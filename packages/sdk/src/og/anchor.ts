@@ -295,7 +295,7 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
       // version never continues it; finishing it is left to the version that submitted it.
       throw new Error(s.routeApproval === undefined
         ? "this anchor's commit was submitted by an earlier SDK version without a final-route check; finish it with that version, or start a new anchor"
-        : "cannot replace a previously submitted route");
+        : "cannot replace a previously submitted route: its saved route approval does not match this route, or was made by an earlier SDK build; finish it with the build that submitted it, or start a new anchor");
     }
     parts ??= await readPublication();
     prepareFinalRoute({ ...route, expectedEnvelopes: parts.map((part) => part.envelope) });

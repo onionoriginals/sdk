@@ -21,8 +21,10 @@ inscribed entries.
 Nothing is broadcast without an explicit confirmation. On mainnet `--yes` is
 ignored: every confirmation needs `yes` typed at a terminal after the question
 is shown, except a routing warning, which needs the code printed with it (see
-`broadcast` below). Piped input and lines typed ahead of the question are not answers
-there, and the step stops. On the other networks a piped answer is kept for
+`broadcast` below). Piped input and lines the command has already received when the
+question appears are not answers there, and the step stops. A line still being
+typed at the terminal is read when Enter is pressed, so answer only after the
+question is shown. On the other networks a piped answer is kept for
 the next question, and input that ends without one is a no.
 
 ## Keys and state
