@@ -152,3 +152,25 @@ describe('serialization utils', () => {
 });
 
 
+
+describe('malformed input stays out of thrown errors', () => {
+  const secret = 'PRIVATE-CLAIM-7f3a';
+  const malformed = `{"credentialSubject":{"ssn":"${secret}"`;
+
+  for (const [name, read] of [
+    ['deserializeDIDDocument', deserializeDIDDocument],
+    ['deserializeCredential', deserializeCredential],
+  ] as const) {
+    test(`${name} throws without the input as a cause`, () => {
+      let thrown: unknown;
+      try {
+        read(malformed);
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).cause).toBeUndefined();
+      expect(Bun.inspect(thrown)).not.toContain(secret);
+    });
+  }
+});
