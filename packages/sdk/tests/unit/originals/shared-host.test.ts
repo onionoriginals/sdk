@@ -372,6 +372,8 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     expect(packaged.includes(r.yId)).toBe(false);
     expect((await r.b.committedLog(r.did)).includes(r.x.line)).toBe(false);
     await rejects(r.b.package(r.did, { checkpoint: r.x.versionId }), "incomplete-evidence");
+    await rejects(r.b.package(r.did, { checkpoint: r.yId }), "incomplete-evidence");
+    await rejects(r.b.prepareEdit(r.did, { parent: r.yId, name: "on Y", author: r.author }), "stale-parent");
     await rejects(r.b.prepareEdit(r.did, { parent: r.x.versionId, name: "on X", author: r.author }), "stale-parent");
   });
 

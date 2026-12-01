@@ -2,7 +2,7 @@
  * T6-033 (P6.7, D25): a shared host that refuses a submission for historical
  * authority on the strength of a signer log supplied with it keeps that log
  * before it answers. The same entry submitted again with only the older log of
- * that DID is refused again; the head does not move.
+ * that DID, after the host restarts, is refused again; the head does not move.
  */
 import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
@@ -65,7 +65,7 @@ describe('T6-033 (P6.7, D25): the evidence behind a historical-authority refusal
     for (const [path, bytes] of readZip((await sdk.package(did)).bytes)) {
       store.saveBytes(OWNER.sub, `${SITE}/originals/${path}`, bytes, path.endsWith('.json') ? 'application/json' : 'application/jsonl');
     }
-    const saves = createSharedSaves({ store, now: () => t });
+    let saves = createSharedSaves({ store, now: () => t });
     const hosted = (path: string) => {
       const file = join(dataDir, 'hosted', SITE, 'originals', path);
       return existsSync(file) ? readFileSync(file, 'utf8') : null;
@@ -93,6 +93,8 @@ describe('T6-033 (P6.7, D25): the evidence behind a historical-authority refusal
     expect(hosted(`${signerPath(author.did)}/did.jsonl`)).toBe(author.newLog);
     expect(hosted('asset/did.jsonl')).toBe(head);
 
+    // The host restarts: a fresh store and shared saves on the same data directory.
+    saves = createSharedSaves({ store: createOriginalsStore({ dataDir }), now: () => t });
     // The same signed entry again, with only the older log: still refused, head unchanged.
     const second = await send(withLog(submission, author.oldLog));
     expect(second.status).toBe(422);
