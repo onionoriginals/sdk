@@ -4,13 +4,14 @@
 "@originals/landing": patch
 ---
 
-Shared hosts and the SDK keep a historically authorized entry as refused, never as pending (spec #55, P6.7, P6.8).
+Shared hosts and the SDK keep a historically authorized entry as refused, never as pending (spec #55 and D25; P6.7, P6.8).
 
 - **Host.** A shared host refuses such an entry with `result: "rejected"`, rule `P6.7`, its head, and a reason of `key-removed-since` or `did-deactivated-since`. The host's original reason is kept in `reasonDetail`.
 - **SDK.** A save that gets this refusal returns a new `historical-authority` status. The refused entry is stored exactly as submitted (`line`, `historicalAuthorityReason`), and it is never retried, resubmitted, bundled, published or inscribed. The only way forward is a new candidate against the current head.
-- **Entries already committed locally.** If the host refuses one for historical authority, the refusal is recorded and the save fails with `CANDIDATE_REFUSED`, not as a fork.
-- **One submission at a time.** Saves and commits of the same Original in one SDK instance are serialized, so a version is never both refused and committed.
-- **Durability.** A first refusal survives power loss in `FileStore`.
+- **Entries already committed locally** (D25). If a host refuses one for historical authority, the SDK records the refusal and keeps the entry, and anything committed after it, as a local branch labelled refused. The main line returns to the entry's parent, so the entry isn't shown as accepted, isn't in `package()`, publishing or inscribing, and nothing is built on it. `refused()` still returns the exact signed line for recovery, and `reconcile()` starts from the host's head. A store left part-way by a crash is repaired the next time it is read.
+- **Host keeps its evidence** (D25). A host that refuses on the strength of a newer signer DID log supplied with the submission stores that log before it answers. A later submission with the older log can't get the same entry accepted.
+- **Locking.** Local decisions for one Original run one at a time. The call to the host runs outside that lock, so a host that calls back into the SDK can't deadlock it.
+- **Durability.** `FileStore` syncs the Original's directory whenever it writes `refused/` or `branches/`.
 - **Host answers.** An acceptance that names the candidate's parent as the head is rejected as `HOST_ANSWER_INVALID`.
 
 Changes existing callers may notice:

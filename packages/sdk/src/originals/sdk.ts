@@ -102,7 +102,7 @@ import { MANIFEST, parentDidOf, parentPath, signerPath, readEvidence, readEviden
 import { HOSTED_PREFIX, assertHostable, type HostedFetch, type RetrievalLimits } from "./hosting.js";
 import { Retrieval, retrievalPlan } from "./retrieval.js";
 import { describeEntry, summarize, type EntrySummary, type OriginalsSigner } from "./signer.js";
-import type { HostAnswer, SharedHost } from "./shared.js";
+import type { HostAnswer, SharedHost, Submission } from "./shared.js";
 import { MemoryStore, headOf, higherVersion, refusedVersionId, staleHead, type OriginalsStore, type StoredRefused } from "./store.js";
 import type { ZipLimits } from "./zip.js";
 import type { PreviewReport } from "./preview.js";
@@ -1494,6 +1494,7 @@ export class OriginalsSDK {
   }
 
   private async stored(did: string): Promise<string> {
+    await this.settleRefused(did);
     const stored = await this.store.get(did);
     if (!stored) sdkError("incomplete-evidence", "ORIGINAL_NOT_FOUND", `${did} is not in this store`);
     return stored.log;
@@ -1893,6 +1894,33 @@ export class OriginalsSDK {
   private readonly signedReports = new WeakMap<SignedCandidate, { log: string; report: OriginalsReport }>();
 
   /**
+   * P6.8, D25: an entry already in local history that a shared host refused for historical authority
+   * stays local history, kept as a branch labelled refused (its refusal record holds the exact signed
+   * line), and the main line returns to the entry before it. So nothing presents it, or anything after
+   * it, as accepted, bundles, publishes or inscribes it, or builds on it, and reconciliation starts from
+   * the host's head. Idempotent and safe without a lock: a crash part-way, an import or another SDK on
+   * the same store converges here on the next read.
+   */
+  private async settleRefused(did: string): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const log = (await this.store.get(did))?.log;
+      if (!log) return;
+      const refusedLines = new Set((await this.store.getRefused(did)).filter((r) => r.historicalAuthorityReason !== undefined).map((r) => r.entry));
+      if (refusedLines.size === 0) return;
+      const all = lines(log);
+      const k = all.findIndex((line) => refusedLines.has(line));
+      if (k <= 0) return; // a refused genesis cannot be a shared-host save
+      await this.store.putBranch(did, log);
+      try {
+        await this.store.commit(did, { expectedHead: headOf(log), log: serializeLines(all.slice(0, k)) });
+        return;
+      } catch (e) {
+        if (!(e instanceof OriginalsError && e.code === "STALE_PARENT")) throw e;
+      }
+    }
+  }
+
+  /**
    * One local decision at a time per Original in this SDK: a refusal and a local commit of the same
    * candidate can never interleave, so a version is never both refused and committed (P6.8).
    */
@@ -2172,6 +2200,8 @@ export class OriginalsSDK {
   private async commitCandidateLocked(candidate: SignedCandidate): Promise<CommitResult> {
     uncheckedNotKept(candidate, "committed");
     await this.notRefused(candidate.original, candidate.versionId);
+    // P6.8, D25: never build on a refused entry, even one a crash left on the main line.
+    await this.settleRefused(candidate.original);
     const stored = (await this.store.get(candidate.original))?.log ?? "";
     const log = stored + serializeLog([candidate.entry]);
     for (const [digest, bytes] of candidate.bytes) await this.store.putResource(digest, bytes);
@@ -2200,10 +2230,15 @@ export class OriginalsSDK {
   async submit(candidate: SignedCandidate, host: SharedHost): Promise<SubmitResult> {
     if (candidate?.kind !== "candidate" || typeof candidate.line !== "string") sdkError("invalid-evidence", "INPUT_INVALID", "submit takes a candidate from sign()");
     uncheckedNotKept(candidate, "submitted");
-    return this.exclusive(candidate.original, () => this.submitLocked(candidate, host));
+    const did = candidate.original;
+    // Local steps hold the Original's lock; the host call does not, so a host that calls back into
+    // this SDK cannot deadlock it. The decision re-reads local state after the answer.
+    const sending = await this.exclusive(did, () => this.prepareSubmission(candidate));
+    const answer = checkAnswer(await host.submit(sending), did);
+    return this.exclusive(did, () => this.decideSubmission(candidate, answer));
   }
 
-  private async submitLocked(candidate: SignedCandidate, host: SharedHost): Promise<SubmitResult> {
+  private async prepareSubmission(candidate: SignedCandidate): Promise<Submission> {
     const did = candidate.original;
     await this.notRefused(did, candidate.versionId);
     const stored = await this.stored(did);
@@ -2223,16 +2258,18 @@ export class OriginalsSDK {
     // the parent's signers, so the host gets them as a package would carry them. A parent this store
     // does not hold is not sent; the host then refuses the entry as incomplete, never accepts it.
     const { parents } = await this.parentEvidence(withEntry, identities, []);
-    const answer = checkAnswer(
-      await host.submit({
-        original: did,
-        entry: candidate.line,
-        resources: Object.fromEntries([...candidate.bytes].filter(([digest]) => versions.has(digest))),
-        identities,
-        ...(parents.length > 0 ? { parents } : {}),
-      }),
-      did,
-    );
+    return {
+      original: did,
+      entry: candidate.line,
+      resources: Object.fromEntries([...candidate.bytes].filter(([digest]) => versions.has(digest))),
+      identities,
+      ...(parents.length > 0 ? { parents } : {}),
+    };
+  }
+
+  private async decideSubmission(candidate: SignedCandidate, answer: HostAnswer): Promise<SubmitResult> {
+    const did = candidate.original;
+    const committed = lines(await this.stored(did)).includes(candidate.line);
     if (answer.status === "stale-parent" || answer.status === "historical-authority") {
       const historical = answer.status === "historical-authority";
       const hostHead = answer.head ?? candidate.parent;
@@ -2243,12 +2280,14 @@ export class OriginalsSDK {
       }
       const record: StoredRefused = { label: "refused", parent: candidate.parent, entry: candidate.line, hostHead,
         ...(historical ? { historicalAuthorityReason: answer.reason } : {}) };
-      // Already local history and refused for historical authority: not a fork. The host's decision is
-      // kept, so this entry is never submitted again (P6.8); local history is not rewritten.
+      // Already local history and refused for historical authority: not a fork (P6.8, D25). The refusal
+      // is recorded first, then the entry, and anything after it, is kept as a refused branch and the
+      // main line returns to its parent, so the entry is never sent, presented, bundled or built on again.
       if (committed && historical) {
         await this.store.putRefused(did, record);
+        await this.settleRefused(did);
         await this.store.putPending(did, null);
-        sdkError("unauthorized-key", "CANDIDATE_REFUSED", `${candidate.versionId} is committed locally, but the host refuses it as historically authorized only (${answer.reason}); sync the signer's DID log, and continue from the host's head ${hostHead} (P6.7, P6.8)`, { hostHead, reason: answer.reason });
+        return { status: "historical-authority", hostHead, reason: answer.reason, refused: await this.hydrateRefused(did, record) };
       }
       // Already local history: retain that branch, not a refused copy of history (P6.6).
       if (committed) {

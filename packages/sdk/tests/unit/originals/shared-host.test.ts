@@ -333,23 +333,72 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     expect((await env.b.get(env.did)).checkpoint).toBe(committed.original.checkpoint);
   });
 
-  test("review: a committed entry refused for historical authority is recorded and never sent again (P6.7, P6.8)", async () => {
+  /** B commits X and then Y locally; a host then refuses X for historical authority (T6-032). */
+  async function committedRefusal() {
     const env = await twoDevices();
-    const mine = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, resource: { bytes: MINE }, author: env.author }), env.signer);
-    const draft = await env.b.prepareEdit(env.did, { parent: env.parent, resource: { bytes: MINE }, author: env.author });
-    await env.b.commit(draft, env.signer);
-    const storedLine = readEvidence((await env.b.package(env.did)).bytes).log.trimEnd().split("\n").at(-1)!;
-    const entry = parseJson(storedLine) as unknown as { versionId: string };
-    const candidate = { ...mine, entry: entry as never, line: storedLine, versionId: entry.versionId };
+    const x = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, resource: { bytes: MINE }, author: env.author }), env.signer);
+    await env.b.commit(await env.b.prepareEdit(env.did, { parent: env.parent, resource: { bytes: MINE }, author: env.author }), env.signer);
+    const xLine = (await env.b.committedLog(env.did)).trimEnd().split("\n").at(-1)!;
+    const xEntry = parseJson(xLine) as unknown as typeof x.entry;
+    const committedX = { ...x, entry: xEntry, line: xLine, versionId: (xEntry as unknown as { versionId: string }).versionId };
+    const y = await env.b.edit(env.did, { parent: committedX.versionId, name: "Harbor, after X", author: env.author, signer: env.signer });
     let sent = 0;
-    const historical: SharedHost = {
-      accepted: () => env.host.accepted(),
-      async submit() { sent++; return { status: "historical-authority", head: env.parent, reason: "key-removed-since" }; },
+    const refusing: SharedHost = {
+      accepted: (did) => env.host.accepted(did),
+      async submit() { sent++; return { status: "historical-authority", head: env.parent!, reason: "key-removed-since" }; },
     };
-    await rejects(env.b.submit(candidate, historical), "unauthorized-key", "CANDIDATE_REFUSED");
-    expect((await env.b.refused(env.did))[0]).toMatchObject({ line: storedLine, historicalAuthorityReason: "key-removed-since" });
-    await rejects(env.b.submit(candidate, historical), "unauthorized-key", "CANDIDATE_REFUSED");
-    expect(sent).toBe(1);
+    const answer = await env.b.submit(committedX, refusing);
+    return { ...env, x: committedX, yId: y.original.checkpoint, refusing, answer, sent: () => sent };
+  }
+
+  test("T6-032: a committed entry refused for historical authority stays local, labelled refused, and is not presented as accepted (P6.8, D25)", async () => {
+    const r = await committedRefusal();
+    expect(r.answer).toMatchObject({ status: "historical-authority", hostHead: r.parent, reason: "key-removed-since" });
+    const [kept] = await r.b.refused(r.did);
+    expect(kept).toMatchObject({ versionId: r.x.versionId, line: r.x.line, historicalAuthorityReason: "key-removed-since" });
+    // Preserved in local history, X and what followed it, as a branch; nothing was rewritten.
+    const branch = (await r.storeB.getBranches(r.did)).find((log) => log.includes(r.x.line));
+    expect(branch).toBeDefined();
+    expect(branch!.includes(r.yId)).toBe(true);
+    // The main line is the host's head: X and Y are not presented as accepted.
+    expect((await r.b.get(r.did)).checkpoint).toBe(r.parent);
+    expect(await r.b.pending(r.did)).toBeUndefined();
+  });
+
+  test("T6-032: a refused committed entry is left out of bundles and publication, and nothing is built on it (P6.8, D25)", async () => {
+    const r = await committedRefusal();
+    const packaged = readEvidence((await r.b.package(r.did)).bytes).log;
+    expect(packaged.includes(r.x.line)).toBe(false);
+    expect(packaged.includes(r.yId)).toBe(false);
+    expect((await r.b.committedLog(r.did)).includes(r.x.line)).toBe(false);
+    await rejects(r.b.package(r.did, { checkpoint: r.x.versionId }), "incomplete-evidence");
+    await rejects(r.b.prepareEdit(r.did, { parent: r.x.versionId, name: "on X", author: r.author }), "stale-parent");
+  });
+
+  test("T6-032: the refused entry is never sent again, and reconciliation starts from the host's head (P6.8, D25)", async () => {
+    const r = await committedRefusal();
+    await rejects(r.b.submit(r.x, r.refusing), "unauthorized-key", "CANDIDATE_REFUSED");
+    expect(r.sent()).toBe(1);
+    const reconciled = await r.b.reconcile(r.did, { host: r.host, refused: r.x.versionId, author: r.author, signer: r.signer, change: { resource: { bytes: MINE } } });
+    expect(reconciled.status).toBe("accepted");
+    const head = (await r.b.get(r.did)).checkpoint;
+    const headEntry = parseJson((await r.b.committedLog(r.did)).trimEnd().split("\n").at(-1)!) as unknown as { versionId: string; parameters?: unknown };
+    expect(headEntry.versionId).toBe(head);
+    expect((await r.b.committedLog(r.did)).includes(r.x.line)).toBe(false);
+    expect((await r.b.refused(r.did))[0].reconciledAs).toBe(head);
+  });
+
+  test("T6-032: the refusal persists, and a store a crash left with the refused entry on its main line is repaired on read (P6.8, D25)", async () => {
+    const r = await committedRefusal();
+    const reopened = OriginalsSDK.create({ store: r.storeB, authors: [r.alice.evidence()] });
+    expect((await reopened.refused(r.did))[0].historicalAuthorityReason).toBe("key-removed-since");
+    expect((await reopened.get(r.did)).checkpoint).toBe(r.parent);
+    // As if the process stopped after recording the refusal, before the main line moved.
+    const branch = (await r.storeB.getBranches(r.did)).find((log) => log.includes(r.x.line))!;
+    await r.storeB.commit(r.did, { expectedHead: r.parent, log: branch });
+    const afterCrash = OriginalsSDK.create({ store: r.storeB, authors: [r.alice.evidence()] });
+    expect((await afterCrash.get(r.did)).checkpoint).toBe(r.parent);
+    expect(readEvidence((await afterCrash.package(r.did)).bytes).log.includes(r.x.line)).toBe(false);
   });
 
   test("review: overlapping submits of one candidate never leave it both refused and committed (P6.8)", async () => {
@@ -381,5 +430,21 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     const impossible: SharedHost = { submit: () => Promise.resolve({ status: "accepted", checkpoint: candidate.versionId, head: parent! }), accepted: () => Promise.reject(new Error("unused")) };
     await rejects(b.submit(candidate, impossible), "invalid-evidence", "HOST_ANSWER_INVALID");
     expect((await b.get(did)).checkpoint).toBe(parent);
+  });
+
+  test("review: a host that commits to the same Original while answering cannot deadlock the SDK", async () => {
+    const { b, did, parent, author, signer, host } = await twoDevices();
+    const mine = await b.sign(await b.prepareEdit(did, { parent, name: "Harbor, sent", author }), signer);
+    const other = await b.prepareEdit(did, { parent, name: "Harbor, local", author });
+    const reentrant: SharedHost = {
+      accepted: (d) => host.accepted(d),
+      async submit() {
+        const local = await b.commit(other, signer);
+        return { status: "stale-parent", head: local.original.checkpoint };
+      },
+    };
+    const timeout = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 2_000));
+    const result = await Promise.race([b.submit(mine, reentrant).then((x) => x.status), timeout]);
+    expect(result).toBe("stale-parent");
   });
 });

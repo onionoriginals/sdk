@@ -714,6 +714,8 @@ export class FileStore implements OriginalsStore {
     return this.track(async () => {
       const dir = join(this.dirOf(did), "branches");
       await fs.mkdir(dir, { recursive: true });
+      // A refused branch is the only copy of a refused committed entry once the main line moves (D25).
+      await fsyncDir(this.dirOf(did));
       const name = `${hashHex(log)}.jsonl`;
       if ((await this.readText(join(dir, name))) === undefined) await this.writeAtomically(dir, name, log);
     });
@@ -742,7 +744,9 @@ export class FileStore implements OriginalsStore {
     // Under the Original's lock: a concurrent label update cannot be lost between the read and the write.
     return this.track(() => this.serialized(did, async () => {
       // The refused/ entry itself must survive power loss, or a first refusal could be retried (P6.8).
-      if (await fs.mkdir(dir, { recursive: true }) !== undefined) await fsyncDir(this.dirOf(did));
+      // Synced every time, so a retry after a failed sync still makes it durable.
+      await fs.mkdir(dir, { recursive: true });
+      await fsyncDir(this.dirOf(did));
       const name = this.didFile(refusedVersionId(refused));
       const existing = await this.readText(join(dir, name));
       if (existing === undefined || (JSON.parse(existing) as StoredRefused).entry === refused.entry) await this.writeAtomically(dir, name, JSON.stringify(refused));
