@@ -32,6 +32,7 @@
     "identity": "complete",
     "authority": "current",
     "state": "valid-as-of",
+    "lifecycle": "active",
     "availability": "partial",
     "offline": "needs-external",
     "bitcoin": "not-read"
