@@ -195,7 +195,7 @@ export function checkBinding(entry: OgEntry, ref: SignerRef, version: SignerVers
   }
   if (type !== "Ed25519") reject("P14.8", "KEY_TYPE", "the key is not Ed25519 (P5.12)", "author-binding");
   if (version.updateKeys.includes(vm.publicKeyMultibase)) reject("P5.3", "UPDATE_KEY", "the key is an updateKey of the signer DID's own log", "author-binding");
-  let ok = false;
+  let ok: boolean;
   try {
     const { proof: _p, ...document } = entry;
     ok = verifyProof(document, proof, vm.publicKeyMultibase);

@@ -49,7 +49,7 @@ export class ES256KSigner extends Signer {
       throw new Error(
         `Invalid multibase key format. Keys must use multicodec headers. ${
           error instanceof Error ? error.message : String(error)
-        }`
+        }`, { cause: error }
       );
     }
     
@@ -85,7 +85,7 @@ export class ES256KSigner extends Signer {
       throw new Error(
         `Invalid multibase key format. Keys must use multicodec headers. ${
           error instanceof Error ? error.message : String(error)
-        }`
+        }`, { cause: error }
       );
     }
 
@@ -116,7 +116,7 @@ export class Ed25519Signer extends Signer {
       throw new Error(
         `Invalid multibase key format. Keys must use multicodec headers. ${
           error instanceof Error ? error.message : String(error)
-        }`
+        }`, { cause: error }
       );
     }
     
@@ -142,7 +142,7 @@ export class Ed25519Signer extends Signer {
       throw new Error(
         `Invalid multibase key format. Keys must use multicodec headers. ${
           error instanceof Error ? error.message : String(error)
-        }`
+        }`, { cause: error }
       );
     }
     
@@ -173,7 +173,7 @@ export class ES256Signer extends Signer {
       throw new Error(
         `Invalid multibase key format. Keys must use multicodec headers. ${
           error instanceof Error ? error.message : String(error)
-        }`
+        }`, { cause: error }
       );
     }
 
@@ -209,7 +209,7 @@ export class ES256Signer extends Signer {
       throw new Error(
         `Invalid multibase key format. Keys must use multicodec headers. ${
           error instanceof Error ? error.message : String(error)
-        }`
+        }`, { cause: error }
       );
     }
 
@@ -240,7 +240,7 @@ export class Bls12381G2Signer extends Signer {
       throw new Error(
         `Invalid multibase key format. Keys must use multicodec headers. ${
           error instanceof Error ? error.message : String(error)
-        }`
+        }`, { cause: error }
       );
     }
 
@@ -266,7 +266,7 @@ export class Bls12381G2Signer extends Signer {
       throw new Error(
         `Invalid multibase key format. Keys must use multicodec headers. ${
           error instanceof Error ? error.message : String(error)
-        }`
+        }`, { cause: error }
       );
     }
 

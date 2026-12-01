@@ -314,7 +314,7 @@ export function createOriginalsStore(opts: {
       // check above and here: fall back to the normal verify-owner path.
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
       if (!existsSync(ownerPath) || readFileSync(ownerPath, 'utf8') !== subOrgId) {
-        throw new Error('FORBIDDEN');
+        throw new Error('FORBIDDEN', { cause: err });
       }
     }
   }
