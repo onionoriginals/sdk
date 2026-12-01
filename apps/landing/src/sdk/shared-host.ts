@@ -11,7 +11,8 @@
  * and the answers
  *   200 { status: "accepted" | "already-accepted", checkpoint, head }
  *   409 { status: "stale-parent", head }
- * Anything else (400, 401, 403, 404, 413, 422, 429, 5xx) is an error, never an answer.
+ *   422 historical-authority refusal matching the SDK decoder (P6.7)
+ * Anything else is a transport error, not a final decision to persist.
  * 403 `{ error: "forbidden_host" }` means the site key's host is not one this
  * instance serves (`VITE_WEBVH_HOST` or the legacy domain; #976 B, G1, P3.6):
  * the save names a did:webvh this host doesn't publish. Any other 403 is the
@@ -25,7 +26,7 @@
  * the alias's public URLs (`OriginalsSDK.retrieveHosted`), and the SDK
  * verifies it before using it.
  */
-import { encodeSubmission as sdkEncodeSubmission } from '@originals/sdk/originals';
+import { encodeSubmission as sdkEncodeSubmission, readHostAnswer } from '@originals/sdk/originals';
 import type { EvidenceContents, HostAnswer, HostedFetch, OriginalsSDK, SharedHost, Submission } from '@originals/sdk/originals';
 import { didWebvhFilesUrl } from '@originals/vh/webvh';
 
@@ -52,12 +53,10 @@ export class SubmitRefusedError extends Error {
   }
 }
 
-/** Interpret the route's answer: accepted, already accepted, stale parent, or an error. */
+/** Use the same outcome decoder as other SDK transports, preserving the landing's generic error type. */
 export function readAnswer(status: number, body: unknown): HostAnswer {
-  const b = body as Partial<HostAnswer> | null;
-  if (status === 200 && (b?.status === 'accepted' || b?.status === 'already-accepted')) return b as HostAnswer;
-  if (status === 409 && b?.status === 'stale-parent') return b as HostAnswer;
-  throw new SubmitRefusedError(status, body);
+  try { return readHostAnswer(status, body); }
+  catch { throw new SubmitRefusedError(status, body); }
 }
 
 export function landingSharedHost(opts: { sdk: OriginalsSDK; aliasDid: string; transport: SubmitTransport; read: HostedFetch }): SharedHost {

@@ -227,7 +227,7 @@ authorized only, `key-not-in-latest-signer-document` (**C12-41**; P7.9).
 Device 2 knows only v2. It signs a new resource version offline, naming
 `#device-2` at v2, and submits it once back online. The host verifies with
 the newest author DID log it holds, v3, and refuses the entry:
-`422 { error: "entry_historically_authorized_only", reason: "key-not-in-latest-signer-document" }`
+`422 { error: "entry_historically_authorized_only", result: "rejected", rule: "P6.7", reason: "key-removed-since", ... }`
 (`packages/host/src/shared-saves.ts` step 5; P7.9, P6.7). Nothing is appended.
 
 Device 2 passes its change, the new bytes, to device 1. Device 1 calls
@@ -241,8 +241,9 @@ await device2.submit(offline, host2); // the host answers 422 entry_historically
 await device1.reconcile(original, { host: host1, author: device1AtV3, signer: device1Signer, change: { resource: { bytes } } });
 ```
 
-The `device 2 afterwards` result in the output is a finding. See
-[Findings](#findings), F1.
+Device 2 records the host’s reason, exact signed entry and draft locally.
+Reopening the file store shows the draft and reason are retained, while
+`pending()` has no candidate to resubmit. The Original's head is unchanged.
 
 <!-- custody-walkthrough output: step 4 -->
 ```text
@@ -302,15 +303,15 @@ device 1's report: {
 }
 device 2 signs offline against <entry 5>: <device 2's offline entry>
 the host refuses device 2's entry: {
-  "http": 422,
-  "body": {
-    "error": "entry_historically_authorized_only",
-    "reason": "key-not-in-latest-signer-document"
-  }
+  "status": "historical-authority",
+  "reason": "key-removed-since",
+  "head": "<entry 5>"
 }
-device 2 afterwards: {
-  "refused": [],
-  "pending": "<device 2's offline entry>",
+device 2 after reopening its store: {
+  "refused": "<device 2's offline entry>",
+  "reason": "key-removed-since",
+  "draftResourceRetained": true,
+  "pending": null,
   "localHead": "<entry 5>"
 }
 device 1 reconciles: {
@@ -422,46 +423,19 @@ exit 0
 
 ## Findings
 
-Steps 1–3 and 5 behave as the issue expects. Step 4 behaves as expected at
-the host and at the reader, with the error code the issue names. The SDK's
-handling of the refused candidate does not match what plan 048 §8 says.
+**F1. Historical-authority refusals are definitive in the SDK (#1036).**
+The shared HTTP adapter distinguishes the host’s historical-authority response
+from stale parent, a transient transport failure, and unrelated 422 errors.
+The SDK persists the exact signed line, reconstructed draft (including its
+staged bytes), and refusal reason before clearing pending. If cleanup is
+interrupted after the refusal is persisted, the same line is not offered as
+pending on restart. A transport failure still leaves the same pending
+candidate available for a retry under P6.4.
 
-**F1. The SDK keeps no `refused` record for a candidate the host refuses as
-historically authorized only, and leaves it pending (P6.7, P6.8, P7.9).**
-Plan 048 §8 says that "a refused candidate is kept as `refused`, and
-`reconcile` has the caller sign a new candidate, with a current key". In the
-run, `device2.refused(original)` is empty and `device2.pending(original)`
-still returns the refused entry. Two causes:
-
-- `HostAnswer` (`packages/sdk/src/originals/shared.ts`) has only `accepted`,
-  `already-accepted` and `stale-parent`. Any other host answer is an error the
-  transport throws, so `submit` cannot tell a 422 refusal from an outage. It
-  leaves the candidate pending, which is the right handling for a lost answer
-  (P6.4).
-- P6.8 defines refused candidates only after a stale-parent conflict. P6.7
-  does not require the host's historical-only check, which the host makes as
-  its step 5 (plan 048 §8). The spec does not say what the SDK keeps after
-  this refusal.
-
-The effect: `sdk.pending()` offers a candidate that the host will refuse again
-on every retry, and `reconcile({ refused })` cannot name it. The change is not
-lost, because the caller still has the bytes and `reconcile` without
-`refused` works, as step 4 shows. A `refused` record would not have helped
-here anyway, since device 1 re-signs from its own store. Proposed fix: add a
-P6.8 sentence saying that a candidate a host refuses because its entry is
-historically authorized only (P7.9) is kept with its draft, labelled refused
-with the reason, and is no longer pending. In the SDK, add a refused outcome
-with a reason to `HostAnswer`, and map the landing's 422 to it in
-`landingSharedHost`. The spec half is proposed in
-[aviarytech/originals-spec#55](https://github.com/aviarytech/originals-spec/pull/55)
-(draft, for an owner decision). The SDK half waits on it (spec first) and is tracked in #1036.
-
-**F2. No section 12 row covers a host refusing a historically-authorized-only
-submission.** C12-41 covers the verifier's report, so step 4 cites it for
-both. originals-spec#55 proposes a row for the host behaviour. The landing
-test `apps/landing/src/sdk/shared-host.test.ts` used to cite C12-127 ("Host
-changes or re-signs a submitted entry") for these refusals. It now cites
-C12-41 and C12-48.
+**F2. Spec evidence.** T6-031 in [originals-spec #55](https://github.com/aviarytech/originals-spec/pull/55)
+(the [proposal snapshot](https://github.com/aviarytech/originals-spec/tree/757a73071fb866ed80a16f8e543630cdd22d7f88/spec))
+records the refusal and reconciliation contract. This is a scoped proposal
+reference, not a change to the SDK’s baseline spec pin.
 
 **Side note (not part of the issue).** Step 2's refusal of the identity key
 has category `invalid-evidence`, code `COMMIT_VERIFICATION_FAILED`, while the

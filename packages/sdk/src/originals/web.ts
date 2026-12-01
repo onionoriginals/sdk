@@ -281,7 +281,7 @@ export function encodeSubmission(submission: Submission): string {
   });
 }
 
-/** The host answered something other than accepted, already accepted or stale parent: an error, never an answer. */
+/** The transport did not receive one of the recognized save outcomes. */
 export class SubmitRefusedError extends OriginalsError {
   readonly status: number;
   readonly body: unknown;
@@ -295,15 +295,29 @@ export class SubmitRefusedError extends OriginalsError {
 }
 
 /**
- * Read the submit route's answer: 200 accepted or already accepted, 409
- * stale parent (P6.7, P6.8). Anything else is a `SubmitRefusedError` with
- * the status and body, never an answer. `OriginalsSDK.submit` checks the
- * answer again before acting on it.
+ * Read the submit route's definitive answers: 200 accepted or already
+ * accepted, 409 stale parent, and 422 historical authority (P6.7–P6.8).
+ * Other replies are errors that do not settle a pending save.
+ * `OriginalsSDK.submit` checks the answer again before acting on it.
  */
 export function readHostAnswer(status: number, body: unknown): HostAnswer {
-  const b = body as Partial<Record<"status" | "checkpoint" | "head", unknown>> | null;
+  const b = body as Partial<Record<"status" | "checkpoint" | "head" | "error" | "result" | "rule" | "reason", unknown>> | null;
   if (status === 200 && (b?.status === "accepted" || b?.status === "already-accepted")) return b as HostAnswer;
   if (status === 409 && b?.status === "stale-parent") return b as HostAnswer;
+  const historicalCode = "entry_historically_authorized_only";
+  const canonical = (b?.error === undefined || b.error === historicalCode)
+    && b?.result === "rejected" && b.rule === "P6.7"
+    && (b.reason === "key-removed-since" || b.reason === "did-deactivated-since") ? b.reason : undefined;
+  const legacy = b?.error === historicalCode && b.result === undefined && b.rule === undefined
+    ? b.reason === "key-not-in-latest-signer-document" ? "key-removed-since"
+      : b.reason === "author-did-deactivated" || b.reason === "signer-did-deactivated" ? "did-deactivated-since"
+      : undefined
+    : undefined;
+  const reason = canonical ?? legacy;
+  if (status === 422 && reason && b && b.status === undefined
+      && (b.head === undefined || (typeof b.head === "string" && b.head.length > 0))) {
+    return { status: "historical-authority", reason, ...(typeof b.head === "string" ? { head: b.head } : {}) };
+  }
   throw new SubmitRefusedError(status, body);
 }
 

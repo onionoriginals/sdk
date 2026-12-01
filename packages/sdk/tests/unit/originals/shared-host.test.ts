@@ -17,6 +17,7 @@ import {
   type SharedHost,
   type SigningRequest,
   type Submission,
+  type StoredPending,
 } from "../../../src/originals/index.js";
 import { Author, bytes, clock, seed } from "./helpers.js";
 
@@ -50,6 +51,37 @@ class FakeHost implements SharedHost {
   }
 }
 
+test("historical authority refusal becomes durable before pending cleanup; transient failures remain pending", async () => {
+  class InterruptCleanup extends MemoryStore {
+    failCleanup = true;
+    override putPending(did: string, pending: StoredPending | null): Promise<void> {
+      return pending === null && this.failCleanup ? Promise.reject(new Error("interrupted pending cleanup")) : super.putPending(did, pending);
+    }
+  }
+  const store = new InterruptCleanup();
+  const { author, signer, b, did, parent, host } = await twoDevices(store);
+  const mine = await b.sign(await b.prepareEdit(did, { parent, name: "Harbor, revised", author }), signer);
+  const reason = "key-removed-since";
+  const historical: SharedHost = {
+    accepted: () => host.accepted(),
+    async submit() { return { status: "historical-authority", head: parent, reason }; },
+  };
+  const unavailable: SharedHost = {
+    accepted: () => host.accepted(),
+    async submit() { throw new Error("transport unavailable"); },
+  };
+  await expect(b.submit(mine, unavailable)).rejects.toThrow("transport unavailable");
+  expect((await b.pending(did))?.line).toBe(mine.line);
+  expect(await b.refused(did)).toHaveLength(0);
+  await expect(b.submit(mine, historical)).rejects.toThrow("interrupted pending cleanup");
+  // A fresh SDK sees persisted refusal even if power failed before pending cleanup.
+  const restarted = OriginalsSDK.create({ store });
+  expect((await store.getPending(did))?.entry).toBe(mine.line);
+  expect(await restarted.pending(did)).toBeUndefined();
+  expect((await restarted.refused(did))[0]).toMatchObject({ line: mine.line, historicalAuthorityReason: reason, hostHead: parent });
+  await rejects(restarted.submit(mine, historical), "unauthorized-key", "CANDIDATE_REFUSED");
+});
+
 async function rejects(promise: Promise<unknown>, category: string, code?: string) {
   let caught: unknown;
   try {
@@ -63,12 +95,11 @@ async function rejects(promise: Promise<unknown>, category: string, code?: strin
 }
 
 /** Two devices of one author with the same Original at the same checkpoint, and a host holding it. */
-async function twoDevices() {
+async function twoDevices(storeB = new MemoryStore()) {
   const alice = await Author.create([{ fragment: "orig", secret: KEY }]);
   const author = alice.ref("orig");
   const signer = alice.signer("orig", KEY);
   const a = OriginalsSDK.create({ store: new MemoryStore(), authors: [alice.evidence()], clock: clock() });
-  const storeB = new MemoryStore();
   const b = OriginalsSDK.create({ store: storeB, authors: [alice.evidence()], clock: clock(Date.parse("2026-10-18T12:00:00.100Z")) });
   const created = await a.create({ name: "Harbor at dawn", resource: { mediaType: "image/jpeg", bytes: B1 }, author, signer });
   if (created.kind !== "original") throw new Error("expected an Original");

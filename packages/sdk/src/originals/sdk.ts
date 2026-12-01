@@ -352,18 +352,20 @@ export interface SignedCandidate {
 }
 
 /**
- * A candidate a shared host refused with a stale-parent conflict (P6.8). It is
- * a valid entry with the same parent as an accepted one, so it is kept for the
- * signer's intended change and is never history: the SDK never commits,
- * packages, publishes, submits or inscribes it.
+ * A candidate a shared host refused for stale parent or historical authority
+ * (P6.8). Kept for the signer's intended change, never used as history: the
+ * SDK never commits, packages, publishes, resubmits or inscribes it.
  */
 export interface RefusedCandidate {
   readonly label: "refused";
   readonly original: string;
   readonly parent: string;
   readonly versionId: string;
-  /** The refused signed entry, exactly as submitted. */
+  /** The parsed refused entry. */
   readonly entry: LogEntry;
+  /** The refused signed entry, exactly as submitted. */
+  readonly line: string;
+  readonly historicalAuthorityReason?: string;
   /** The draft it was signed from: the same entry without its proof, with its new bytes. */
   readonly draft: Draft;
   /** The host's head when it refused. */
@@ -383,7 +385,8 @@ export type SubmitResult =
       behind: boolean;
       original: OriginalView;
     }
-  | { status: "stale-parent"; hostHead: string; refused: RefusedCandidate };
+  | { status: "stale-parent"; hostHead: string; refused: RefusedCandidate }
+  | { status: "historical-authority"; hostHead: string; reason: string; refused: RefusedCandidate };
 
 /** The content a reconciled candidate changes; its parent is always the host's new head. */
 export type ReconciledChange = Pick<EditInput, "name" | "metadata" | "resource">;
@@ -964,11 +967,14 @@ function aliasesOf(log: string): string[] {
 }
 
 function checkAnswer(answer: unknown, did: string): HostAnswer {
-  const a = answer as Partial<Record<"status" | "checkpoint" | "head", unknown>> | null;
-  const ok =
-    typeof a === "object" && a !== null && typeof a.head === "string" &&
-    (a.status === "stale-parent" || ((a.status === "accepted" || a.status === "already-accepted") && typeof a.checkpoint === "string"));
-  if (!ok) sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host's answer for ${did} is not accepted, already-accepted or stale-parent`);
+  const a = answer as Partial<Record<"status" | "checkpoint" | "head" | "reason", unknown>> | null;
+  const ok = typeof a === "object" && a !== null && (
+    (a.status === "historical-authority" && (a.reason === "key-removed-since" || a.reason === "did-deactivated-since")
+      && (a.head === undefined || (typeof a.head === "string" && a.head.length > 0)))
+    || (typeof a.head === "string" && (a.status === "stale-parent"
+      || ((a.status === "accepted" || a.status === "already-accepted") && typeof a.checkpoint === "string")))
+  );
+  if (!ok) sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host's answer for ${did} does not describe a recognized save outcome`);
   return a as HostAnswer;
 }
 
@@ -1895,8 +1901,10 @@ export class OriginalsSDK {
 
   /** A refused candidate is never signed, committed or submitted again (P6.8). */
   private async notRefused(did: string, versionId: string): Promise<void> {
-    if ((await this.store.getRefused(did)).some((r) => refusedVersionId(r) === versionId)) {
-      sdkError("stale-parent", "CANDIDATE_REFUSED", `${versionId} was refused by a shared host; reconcile it into a new candidate against the new head (P6.8)`);
+    const refused = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === versionId);
+    if (refused) {
+      sdkError(refused.historicalAuthorityReason === undefined ? "stale-parent" : "unauthorized-key",
+        "CANDIDATE_REFUSED", `${versionId} was refused by a shared host; reconcile it into a new candidate against the current head (P6.8)`);
     }
   }
 
@@ -2204,16 +2212,28 @@ export class OriginalsSDK {
       }),
       did,
     );
-    if (answer.status === "stale-parent") {
-      if (answer.head === candidate.parent) sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host refused ${candidate.versionId} as stale while naming its parent as the head`);
-      await this.store.putPending(did, null);
-      // Already local history: the host and this store have diverged, which is a fork, not a refusal (P6.6).
-      if (committed) {
-        sdkError("fork", "HOST_DIVERGES", `${candidate.versionId} is committed locally but the host's head ${answer.head} does not extend it; sync keeps the host's branch beside local history (P6.6)`, { hostHead: answer.head });
+    if (answer.status === "stale-parent" || answer.status === "historical-authority") {
+      const historical = answer.status === "historical-authority";
+      const hostHead = answer.head ?? candidate.parent;
+      // The legacy 422 omitted head but was returned only after a parent match.
+      if (candidate.parent === null || hostHead === null
+          || (historical ? hostHead !== candidate.parent : hostHead === candidate.parent)) {
+        sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host's refusal of ${candidate.versionId} is inconsistent with its parent`);
       }
-      const record: StoredRefused = { label: "refused", parent: candidate.parent!, entry: candidate.line, hostHead: answer.head };
+      // Already local history: retain that branch, not a refused copy of history (P6.6).
+      if (committed) {
+        await this.store.putPending(did, null);
+        sdkError("fork", "HOST_DIVERGES", `${candidate.versionId} is committed locally but not accepted at the host's head ${hostHead}; sync keeps the host's branch beside local history (P6.6)`, { hostHead });
+      }
+      const record: StoredRefused = { label: "refused", parent: candidate.parent, entry: candidate.line, hostHead,
+        ...(historical ? { historicalAuthorityReason: answer.reason } : {}) };
+      // Persist the irreversible decision first. If deleting pending fails, pending() suppresses this same entry.
       await this.store.putRefused(did, record);
-      return { status: "stale-parent", hostHead: answer.head, refused: await this.hydrateRefused(did, record) };
+      await this.store.putPending(did, null);
+      const refused = await this.hydrateRefused(did, record);
+      return historical
+        ? { status: "historical-authority", hostHead, reason: answer.reason, refused }
+        : { status: "stale-parent", hostHead, refused };
     }
     if (answer.checkpoint !== candidate.versionId) {
       sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host answered for ${answer.checkpoint}, not ${candidate.versionId}`);
@@ -2231,6 +2251,7 @@ export class OriginalsSDK {
   async pending(did: string): Promise<SignedCandidate | undefined> {
     const record = await this.store.getPending(did);
     if (!record) return undefined;
+    if ((await this.store.getRefused(did)).some((r) => r.entry === record.entry)) return undefined;
     const entry = parseJson(record.entry) as unknown as LogEntry;
     const { proof: _proof, ...unsigned } = entry;
     const parentLine = lines((await this.store.get(did))?.log ?? "").find((line) => (JSON.parse(line) as { versionId?: unknown }).versionId === record.parent);
@@ -2264,7 +2285,9 @@ export class OriginalsSDK {
     }
     const summary = summarize(unsigned, previous);
     const draft: Draft = { kind: "draft", signed: false, original: did, parent: record.parent, entry: unsigned, summary, display: describeEntry(summary), bytes };
-    return { label: "refused", original: did, parent: record.parent, versionId: entry.versionId, entry, draft, hostHead: record.hostHead, ...(record.reconciledAs ? { reconciledAs: record.reconciledAs } : {}) };
+    return { label: "refused", original: did, parent: record.parent, versionId: entry.versionId, entry, line: record.entry, draft, hostHead: record.hostHead,
+      ...(record.historicalAuthorityReason === undefined ? {} : { historicalAuthorityReason: record.historicalAuthorityReason }),
+      ...(record.reconciledAs ? { reconciledAs: record.reconciledAs } : {}) };
   }
 
   /**
@@ -2277,7 +2300,7 @@ export class OriginalsSDK {
   }
 
   /**
-   * Reconcile after a stale-parent conflict (P6.8): fetch and verify the
+   * Reconcile a refused candidate (P6.8): fetch and verify the
    * host's new head, prepare a candidate with the caller's reconciled change
    * against it, show the signer the change from the new head (P5.11) and
    * submit what the signer signs. The SDK never merges and never signs on its
@@ -2303,7 +2326,7 @@ export class OriginalsSDK {
     const draft = await this.prepareEdit(did, { ...change, parent: head.checkpoint, author: input.author });
     const result = await this.submit(await this.sign(draft, signers as OriginalsSigner), input.host);
     // The refused candidate stays, labelled with what carried its change (P6.8).
-    if (result.status !== "stale-parent" && kept) {
+    if ((result.status === "accepted" || result.status === "already-accepted") && kept) {
       const record = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === kept.versionId);
       if (record) await this.store.putRefused(did, { ...record, reconciledAs: draft.entry.versionId });
     }

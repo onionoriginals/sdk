@@ -36,10 +36,9 @@ export interface CommitUpdate {
 }
 
 /**
- * A signed candidate a shared host refused with a stale-parent conflict
- * (P6.7, P6.8). It is a valid entry with the same parent as an accepted one,
- * so it is never history: it is kept so the signer's intended change is not
- * lost, and reconciled into a new candidate against the new head.
+ * A signed candidate a shared host definitively refused (P6.7, P6.8),
+ * for a stale parent or historical authority. It is not history: it is
+ * kept so the signer's change can be reconciled in a new candidate.
  */
 export interface StoredRefused {
   label: "refused";
@@ -49,6 +48,8 @@ export interface StoredRefused {
   entry: string;
   /** The host's head when it refused. */
   hostHead: string;
+  /** Historical-authority refusal; omitted for legacy and stale-parent records. */
+  historicalAuthorityReason?: string;
   /** The accepted candidate that carried its change, once reconciled (P6.8). The refused entry is kept either way. */
   reconciledAs?: string;
 }

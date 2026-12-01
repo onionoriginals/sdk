@@ -71,11 +71,11 @@ describe('custody walkthrough (docs/CUSTODY_WALKTHROUGH.md, issue #1024)', () =>
 
   test('step 4, C12-41 and C12-126: the seal is historically authorized only; the host refuses device 2; device 1 reconciles', () => {
     expect(step(4)).toMatch(/"versionId": "<entry 2>",\s+"did": "<author>",\s+"role": "author",\s+"reason": "key-not-in-latest-signer-document"/);
-    expect(step(4)).toMatch(/"http": 422,\s+"body": \{\s+"error": "entry_historically_authorized_only",\s+"reason": "key-not-in-latest-signer-document"/);
+    expect(step(4)).toMatch(/the host refuses device 2's entry: \{\s+"status": "historical-authority",\s+"reason": "key-removed-since"/);
     expect(step(4)).toMatch(/device 1 reconciles: \{\s+"status": "accepted"/);
     expect(step(4)).toContain('<entry 6>  author  <author>#device-1 @ <author v3>');
-    // The finding the doc reports: the refused candidate is neither kept as refused (P6.8) nor cleared from pending.
-    expect(step(4)).toMatch(/"refused": \[\],\s+"pending": "<device 2's offline entry>"/);
+    // The real host response became a durable refusal. The walkthrough reopens the file store.
+    expect(step(4)).toMatch(/"refused": "<device 2's offline entry>",\s+"reason": "key-removed-since",\s+"draftResourceRetained": true,\s+"pending": null/);
   });
 
   test('step 5, C12-01 and C12-22: a fresh process with no key and no network verifies the package, valid as of its checkpoint, never current', () => {

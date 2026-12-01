@@ -726,14 +726,8 @@ export function createSharedSaves(deps: { store: OriginalsStore; now: () => numb
       report.authorBinding.status === 'valid' && report.identityEvidence.status === 'complete' &&
       report.head === s.parsed.versionId &&
       report.resources.versions.filter((v) => v.versionId === s.parsed.versionId).every((v) => v.bytes === 'verified');
-    if (!ok) return refuse(422, 'entry_invalid', { reasons: report.reasons, failure: report.history.failure ?? null });
-    // 5. Never accept an entry that is historically authorized only (P7.9, P6.5, P5.18). Being current
-    // is not asked: no unanchored Original is (P7.10).
-    const historical = report.historicallyAuthorizedOnly.find((h) => h.versionId === s.parsed.versionId);
-    if (historical) return refuse(422, 'entry_historically_authorized_only', { reason: historical.reason });
-
-    // 6. One synchronous step: compare the head, the signer DID logs and the resources verification
-    // used again (P1), then store durably and publish (P6.2).
+    // Use one checked snapshot for both refusal and append. Either decision
+    // must use the same head, signer logs and resources that verification used (P1, P6.7).
     if (!sameBytes(store.readHosted(assetKey), logBytes)) return 'again';
     for (const [key, used] of usedFiles) {
       const now = store.readHosted(key);
@@ -742,6 +736,16 @@ export function createSharedSaves(deps: { store: OriginalsStore; now: () => numb
     for (const digest of added) {
       if (!newBytes.has(digest) && !store.readHosted(`${siteKey}/originals/resources/${digest}`)) return 'again';
     }
+    if (!ok) return refuse(422, 'entry_invalid', { reasons: report.reasons, failure: report.history.failure ?? null });
+    const historical = report.historicallyAuthorizedOnly.find((h) => h.versionId === s.parsed.versionId);
+    if (historical) {
+      const { reason } = historical;
+      const label = reason === 'key-not-in-latest-signer-document' ? 'key-removed-since'
+        : reason === 'author-did-deactivated' || reason === 'signer-did-deactivated' ? 'did-deactivated-since' : null;
+      return refuse(422, 'entry_historically_authorized_only',
+        label === null ? { reason } : { result: 'rejected', rule: 'P6.7', head, reason: label, reasonDetail: reason });
+    }
+    // Store durably and publish only after admission (P6.2).
     for (const [digest, bytes] of newBytes) {
       store.saveBytes(owner, `${siteKey}/originals/resources/${digest}`, bytes, signedMediaType(s.entry, digest) ?? 'application/octet-stream');
     }
