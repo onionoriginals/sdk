@@ -6,5 +6,7 @@ repository's generator is used: the SDK reproduces these files from its own
 implementation, so that it and `vectors/tools/check.mjs` are two independent
 implementations (T14-091, D21).
 
+The expected reports add the lifecycle axis from the proposed P7.18 report update ([spec PR #100](https://github.com/aviarytech/originals-spec/pull/100)). This overlay changes no other fixture fields and will be repinned after the spec lands.
+
 The keys are test keys: each secret is
 `SHA-256("originals-spec test vector seed: <label>")`. Never use them for anything else.
