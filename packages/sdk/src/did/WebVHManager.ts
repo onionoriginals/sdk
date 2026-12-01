@@ -4,10 +4,12 @@ import { signingInput } from '../crypto/signingInput.js';
 import { Ed25519Signer } from '../crypto/Signer.js';
 import { DIDDocument, KeyPair, ExternalSigner, ExternalVerifier, VerificationMethod as DidDocVerificationMethod } from '../types/index.js';
 import { StructuredError } from '../utils/telemetry.js';
-import { canonicalWebVHPaths, isWebVHPathSegment } from './webvh-names.js';
+import { isWebVHPathSegment } from './webvh-names.js';
+import { assertEd25519WebVHUpdateKeys, computeNextKeyHash, normalizeUpdateKey, requireWebVHPaths } from './webvh-rules.js';
+export { assertEd25519WebVHUpdateKeys, computeNextKeyHash, normalizeUpdateKey, requireWebVHPaths } from './webvh-rules.js';
 import { buildWebVHCreateDocument, buildWebVHUpdateDocument, type WebVHDocumentFields } from './webvh-document.js';
-import { sha256 } from '@noble/hashes/sha2.js';
-import { base58 } from '@scure/base';
+import { generateTspWebvhKeyMaterial, tspWebvhDocumentFields } from '../tsp/webvh-fields.js';
+import { resolveTspTransportUrl, type TspWebvhEnable } from '../tsp/transport-url.js';
 /**
  * Node-only modules, loaded on first use. Only saveDIDLog/loadDIDLog touch the
  * filesystem, but a static import here made every entry point that reaches
@@ -23,91 +25,6 @@ async function loadNodeModules(): Promise<{ fs: typeof import('fs'); path: typeo
   return { fs, path };
 }
 
-/**
- * Validate and DID-encode caller-supplied decoded `paths` with the shared did:webvh rule,
- * as `StructuredError`s for the identity seams.
- */
-export function requireWebVHPaths(paths: unknown): string[] {
-  const result = canonicalWebVHPaths(paths);
-  if (result.ok) return result.segments;
-  if (result.reason === 'reserved')
-    throw new StructuredError(
-      'WEBVH_PATH_RESERVED',
-      'The .well-known path segment is reserved: paths: [".well-known"] would host its log at /.well-known/did.jsonl, the same location as paths: []. Omit paths to publish there.'
-    );
-  const at = result.index === undefined ? '' : ` paths[${result.index}] is invalid;`;
-  throw new StructuredError(
-    'WEBVH_PATH_SEGMENT_INVALID',
-    `Invalid path segment in DID paths:${at} supply an array of non-empty decoded segments, not "." or "..", with no "/", "\\", NUL, or leading/trailing whitespace.`
-  );
-}
-
-/**
- * Compute the pre-rotation key hash for an update key.
- * Mirrors didwebvh-ts's internal `deriveNextKeyHash`:
- *   SHA-256(utf8(updateKey)) → prepend multihash header [0x12, 0x20] → base58btc encode (no multibase prefix).
- *
- * @param updateKey - The update key exactly as it will appear in `updateKeys`,
- *   i.e. a bare multikey string such as "z6Mk..." (didwebvh-ts >= 2.8 / did:webvh spec format)
- * @returns Base58btc-encoded multihash string suitable for use in `nextKeyHashes`
- */
-export function computeNextKeyHash(updateKey: string): string {
-  const data = new TextEncoder().encode(updateKey);
-  const digest = sha256(data);
-  // Multihash: 0x12 = sha2-256 code, 0x20 = 32 bytes (digest length)
-  const multihash = new Uint8Array(2 + digest.length);
-  multihash[0] = 0x12;
-  multihash[1] = 0x20;
-  multihash.set(digest, 2);
-  return base58.encode(multihash);
-}
-
-/**
- * Normalize an update key to the bare multikey form required by
- * didwebvh-ts >= 2.8 (and the did:webvh spec): "z6Mk...".
- * Accepts legacy "did:key:z6Mk..." / "did:key:z6Mk...#z6Mk..." input and
- * strips the prefix and fragment.
- */
-export function normalizeUpdateKey(key: string): string {
-  if (key.startsWith('did:key:')) {
-    return key.slice('did:key:'.length).split('#')[0];
-  }
-  return key;
-}
-
-/**
- * did:webvh log resolution in this SDK is Ed25519-only: DID-log proofs are
- * verified with Ed25519Verifier (see DIDManager.resolveDID), and per the
- * did:webvh spec each log entry must be signed by an updateKey. A DID whose
- * updateKeys are not Ed25519 would therefore sign successfully at create time
- * yet resolve to null everywhere — reject that up front.
- *
- * Note this deliberately checks ONLY updateKeys: a did:webvh document may
- * validly publish non-Ed25519 verification methods for other purposes
- * (e.g. X25519 keyAgreement) without affecting log resolvability.
- */
-export function assertEd25519WebVHUpdateKeys(updateKeys: readonly string[] | undefined): void {
-  for (const key of updateKeys ?? []) {
-    let type: string;
-    try {
-      type = multikey.decodePublicKey(key).type;
-    } catch (e) {
-      // Caller-controlled input (createDIDWebVH's externalSigner path, and
-      // every rotation/recovery entry) crossing the public SDK seam (#711):
-      // needs a stable .code, not a raw Error.
-      throw new StructuredError(
-        'WEBVH_UPDATE_KEY_INVALID',
-        `did:webvh updateKey is not a valid public multikey: ${key} (${(e as Error).message})`
-      );
-    }
-    if (type !== 'Ed25519') {
-      throw new StructuredError(
-        'WEBVH_UPDATE_KEY_NOT_ED25519',
-        `did:webvh only supports Ed25519 keys (resolution verifies DID logs with Ed25519); updateKey uses ${type}`
-      );
-    }
-  }
-}
 
 /**
  * The `didDocument` argument for a didwebvh-ts 3 `updateDID` call: the
@@ -244,6 +161,8 @@ export interface CreateWebVHOptions {
   alsoKnownAs?: string[];
   /** Service endpoints to carry into the DID document. */
   services?: Array<Record<string, unknown>>;
+  /** When truthy, publish X25519 keyAgreement + TSPTransport (Multikey only). */
+  tsp?: TspWebvhEnable;
 }
 
 export interface CreateWebVHResult {
@@ -265,6 +184,11 @@ export interface CreateWebVHResult {
    * next `rotateDIDWebVHKeys` call to execute a valid pre-rotation.
    */
   nextKeyPair?: KeyPair;
+  /** Present when `tsp` was requested at creation; retain the encryption private key. */
+  tspEncryption?: {
+    encryptionPrivateMultibase: string;
+    encryptionPublicMultibase: string;
+  };
 }
 
 export interface RotateWebVHKeysOptions {
@@ -373,9 +297,13 @@ export class WebVHManager {
       additionalVerificationMethods,
       alsoKnownAs,
       services,
+      tsp,
     } = options;
 
     const canonicalPaths = requireWebVHPaths(paths);
+    let tspMaterial: ReturnType<typeof generateTspWebvhKeyMaterial> | undefined;
+    let mergedServices = services ?? [];
+    let keyAgreementForTsp: string[] | undefined;
 
     // Dynamically import didwebvh-ts to avoid module resolution issues
     const mod = await import('didwebvh-ts') as unknown as {
@@ -506,8 +434,25 @@ export class WebVHManager {
 
     // Publish any carried-over verification methods after the signing key.
     // They are verification-only: updateKeys stays restricted to the signing key(s).
-    if (additionalVerificationMethods && additionalVerificationMethods.length > 0) {
-      verificationMethods = [...verificationMethods, ...additionalVerificationMethods];
+    let extraVerificationMethods = additionalVerificationMethods ?? [];
+    const transportUrl = resolveTspTransportUrl(tsp, { domain, paths: canonicalPaths });
+    if (transportUrl) {
+      tspMaterial = generateTspWebvhKeyMaterial();
+      const tspFields = tspWebvhDocumentFields(transportUrl, tspMaterial);
+      const tspVms: VerificationMethod[] = tspFields.additionalVerificationMethods.map((vm) => ({
+        id: vm.id,
+        type: vm.type,
+        controller: vm.controller,
+        publicKeyMultibase: vm.publicKeyMultibase!,
+        secretKeyMultibase: vm.secretKeyMultibase,
+        purpose: vm.purpose,
+      }));
+      extraVerificationMethods = [...extraVerificationMethods, ...tspVms];
+      mergedServices = [...mergedServices, ...tspFields.services];
+      keyAgreementForTsp = tspFields.keyAgreement;
+    }
+    if (extraVerificationMethods.length > 0) {
+      verificationMethods = [...verificationMethods, ...extraVerificationMethods];
     }
 
     // The authentication/assertionMethod relationships must reference a
@@ -539,7 +484,8 @@ export class WebVHManager {
         authentication: [signingVmId],
         assertionMethod: [signingVmId],
         ...(alsoKnownAs && alsoKnownAs.length > 0 ? { alsoKnownAs } : {}),
-        ...(services && services.length > 0 ? { services } : {}),
+        ...(mergedServices.length > 0 ? { services: mergedServices } : {}),
+        ...(keyAgreementForTsp ? { keyAgreement: keyAgreementForTsp } : {}),
       }),
     };
     if (nextKeyHashes) {
@@ -568,6 +514,14 @@ export class WebVHManager {
       ...(keyPair ? { keyPair } : {}),
       logPath,
       ...(nextKeyPairForPrerotation ? { nextKeyPair: nextKeyPairForPrerotation } : {}),
+      ...(tspMaterial
+        ? {
+            tspEncryption: {
+              encryptionPrivateMultibase: tspMaterial.encryptionPrivateMultibase,
+              encryptionPublicMultibase: tspMaterial.encryptionPublicMultibase,
+            },
+          }
+        : {}),
     };
   }
 
@@ -710,8 +664,15 @@ export class WebVHManager {
     signer: ExternalSigner | { privateKey: string; publicKey: string };
     verifier?: ExternalVerifier;
     outputDir?: string;
-  }): Promise<{ didDocument: DIDDocument; log: DIDLog; logPath?: string }> {
-    const { did, currentLog, updates, signer: providedSigner, verifier: providedVerifier, outputDir } = options;
+    /** Add or replace TSP keyAgreement + TSPTransport on this update (Multikey only). */
+    tsp?: TspWebvhEnable;
+  }): Promise<{
+    didDocument: DIDDocument;
+    log: DIDLog;
+    logPath?: string;
+    tspEncryption?: { encryptionPrivateMultibase: string; encryptionPublicMultibase: string };
+  }> {
+    const { did, currentLog, updates, signer: providedSigner, verifier: providedVerifier, outputDir, tsp } = options;
 
     // updateDIDWebVH appends an ordinary (non-pre-rotation) entry. On a
     // pre-rotation chain that would set an un-committed updateKey and break
@@ -791,10 +752,40 @@ export class WebVHManager {
     const currentEntry = currentLog[currentLog.length - 1];
     const currentDoc = currentEntry.state as unknown as DIDDocument;
 
+    let tspMaterial: ReturnType<typeof generateTspWebvhKeyMaterial> | undefined;
+    let tspMerged = { ...updates };
+    const transportUrl = resolveTspTransportUrl(tsp, { domain: '', paths: [], did });
+    if (transportUrl) {
+      tspMaterial = generateTspWebvhKeyMaterial();
+      const tspFields = tspWebvhDocumentFields(transportUrl, tspMaterial);
+      const vms = [
+        ...(currentDoc.verificationMethod ?? []),
+        ...(updates.verificationMethod ?? []).filter(
+          (u) => !(currentDoc.verificationMethod ?? []).some((e) => e.id === (u as { id?: string }).id),
+        ),
+        ...tspFields.additionalVerificationMethods,
+      ];
+      const svc = [
+        ...(currentDoc.service ?? []).filter(
+          (s) => (s as { type?: string }).type !== 'TSPTransport',
+        ),
+        ...(updates.service ?? []).filter(
+          (s) => (s as { type?: string }).type !== 'TSPTransport',
+        ),
+        ...tspFields.services,
+      ];
+      tspMerged = {
+        ...updates,
+        verificationMethod: vms as DidDocVerificationMethod[],
+        service: svc as DIDDocument['service'],
+        keyAgreement: tspFields.keyAgreement,
+      };
+    }
+
     // Merge updates with current document
     const updatedDoc: DIDDocument = {
       ...currentDoc,
-      ...updates,
+      ...tspMerged,
       id: did, // Ensure ID doesn't change
     };
 
@@ -803,7 +794,7 @@ export class WebVHManager {
     // didwebvh-ts 2.8.0 rules this API has always applied. (2.8.0 ignored a
     // `doc` option, so passing the merged document made every update a signed
     // no-op, issue #338.)
-    const namedOptions = this.deriveUpdateOptions(updatedDoc, updates);
+    const namedOptions = this.deriveUpdateOptions(updatedDoc, tspMerged);
 
     // Update the DID using didwebvh-ts
     const result = await updateDID({
@@ -828,6 +819,14 @@ export class WebVHManager {
       didDocument: result.doc,
       log: result.log,
       logPath,
+      ...(tspMaterial
+        ? {
+            tspEncryption: {
+              encryptionPrivateMultibase: tspMaterial.encryptionPrivateMultibase,
+              encryptionPublicMultibase: tspMaterial.encryptionPublicMultibase,
+            },
+          }
+        : {}),
     };
   }
 

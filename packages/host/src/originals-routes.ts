@@ -29,8 +29,8 @@
  */
 import { json, type Handler } from './router.js';
 import { createRateLimiter } from './rate-limit.js';
-import type { OriginalsStore, OriginalInscription } from './originals-store.js';
-import { bytesMatchDigest, classifyHostedKey, hostedContentType, parseWitnessFile, signedMediaType, signerLogVerdict, signerWitnessVerdict } from './hosted-layout.js';
+import { storeFullBody, type OriginalsStore, type OriginalInscription } from './originals-store.js';
+import { bytesMatchDigest, classifyHostedKey, hostedContentType, parentLogVerdict, parseWitnessFile, signedMediaType, signerLogVerdict, signerWitnessVerdict } from './hosted-layout.js';
 import { readBodyCapped } from './body.js';
 import { createSharedSaves, parseSubmission } from './shared-saves.js';
 
@@ -147,7 +147,7 @@ export function createOriginalsRoutes(deps: {
 
   function storeError(e: unknown): Response {
     const msg = (e as Error).message;
-    if (msg === 'STORE_FULL') return json({ error: 'store_full' }, 507);
+    if (msg === 'STORE_FULL') return json(storeFullBody(e), 507);
     if (msg === 'BAD_KEY') return json({ error: 'bad_key' }, 400);
     if (msg === 'FORBIDDEN') return json({ error: 'forbidden' }, 403);
     if (msg === 'INCONSISTENT_OWNERSHIP') return json({ error: 'inconsistent_ownership' }, 409);
@@ -206,6 +206,10 @@ export function createOriginalsRoutes(deps: {
         if (sameBytes(store.readHosted(key), stored) && sameBytes(store.readHosted(witnessKey), witnessBytes)) break;
         if (attempt >= 2) return json({ error: 'identity_log_contended' }, 409);
       }
+    } else if (hosted.kind === 'evidence' && hosted.parentHex !== undefined) {
+      // A parent log only grows (P5.25, P5.26): never a rollback of what a save stored.
+      const verdict = parentLogVerdict(store.readHosted(key), bytes, hosted.parentHex);
+      if (verdict) return json({ error: verdict }, verdict === 'parent_log_invalid' ? 422 : 409);
     } else if (hosted.kind === 'evidence' && hosted.signer === 'witness') {
       // Judged by the proofs it carries and by the stored log it must never
       // weaken (#965 review r4, finding 3), with the same re-read as a log.

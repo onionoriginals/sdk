@@ -1,8 +1,10 @@
 /**
  * The `originals:1.0` did:vh extension (did:vh PR 3) as a VH-Log
  * specialisation. Keys come from the author DID (VH-Log PR 11): one proof per
- * entry (P5.2), by the author key the entry names (P5.3). versionTime carries
- * milliseconds (VH-Log PR 8; owner decision Q8).
+ * entry (P5.2), by the author key the entry names (P5.3), or, for a set
+ * Original, one proof per signer the entry names, in the same order, each by
+ * that signer's key (P5.22, P14.8). versionTime
+ * carries milliseconds (VH-Log PR 8; owner decision Q8).
  *
  * No witnesses (P9.8, P9.9; owner decision Q14): an asset log never sets the
  * VH witness parameter to anything but `{}`. Unanchored Originals have claimed
@@ -16,7 +18,48 @@ import type { LogEntry, Specialisation, VerifiedEntry, VersionRules } from "../l
 import type { DidVhExtension } from "../didvh/index.js";
 import { parseDidWebvh } from "../webvh/index.js";
 import { authorKey, authorMethod, namedVersion, versionNumberOf, type AuthorHistory } from "./author.js";
-import { ORIGINALS_METHOD, checkAuthorRef, checkEditorChange, checkEditorRef, checkEntryState, type AuthorRef, type EntryState } from "./state.js";
+import { checkPin, inheritedGrant, lookupPin, pinFailure, type ParentViews } from "./parent.js";
+import { checkScopeChange, type ObjectLookup, type ScopeCheck, type ScopeViews } from "./scope.js";
+import {
+  ORIGINALS_LIMITS,
+  ORIGINALS_METHOD,
+  authorRefsOf,
+  checkAuthorMember,
+  checkEditorChange,
+  checkEditorRef,
+  checkEntrySigners,
+  checkEntryState,
+  checkParent,
+  outsideGrant,
+  type AuthorRef,
+  type EditorGrant,
+  type EntryState,
+  type GrantSource,
+  type ParentRef,
+} from "./state.js";
+
+/** The grant an editor entry relied on (P5.24): direct or inherited, and for an inherited one the parent version. */
+export interface GrantUse {
+  source: GrantSource;
+  grant: EditorGrant;
+  parent?: ParentRef;
+  /** For a scoped grant (P5.28): checked, or not required because the entry keeps the resource's digest. */
+  scope?: { type: string; status: "checked" | "not-required" };
+}
+
+/** What the profile's rules read beyond the signer histories. */
+export interface OriginalsRulesContext {
+  /** The parent Originals the verifier holds evidence of (P5.24, P5.25). Without it, a child's entries are incomplete. */
+  parents?: ParentViews;
+  /** Filled with the grant each editor entry relied on, for the report (P5.24). */
+  grants?: WeakMap<object, GrantUse>;
+  /**
+   * Checking scoped grants (P5.28, P5.29): where resource bytes and the
+   * objects they reference come from, the views this verifier implements,
+   * and, filled here, every object digest a check read or lacked.
+   */
+  scopes?: { lookup: ObjectLookup; views: ScopeViews; read?: Set<string>; missing?: Set<string> };
+}
 
 export const ORIGINALS_1_0: VersionRules = Object.freeze({
   vhLog: "vh-log:1.0",
@@ -59,7 +102,7 @@ function namedThrough(record: WeakMap<LogEntry, Named>, previous: VerifiedEntry 
   if (known) return known;
   // A predecessor verified elsewhere: its own signer and author references are what it names.
   const state = previous.entry.state as unknown as EntryState;
-  const out = new Map([[identityKey(state.author.did), state.author.versionId]]);
+  const out = new Map(authorRefsOf(state).map((r) => [identityKey(r.did), r.versionId]));
   if (state.editor) out.set(identityKey(state.editor.did), state.editor.versionId);
   return out;
 }
@@ -83,27 +126,78 @@ function namedThrough(record: WeakMap<LogEntry, Named>, previous: VerifiedEntry 
  * at its inscription time (P9.15), in `assembleFromBitcoin` through the same
  * `signerOf`.
  */
-export function originalsRules(authors: Iterable<AuthorHistory>): Omit<Specialisation, "versions" | "versionParameter"> {
+export function originalsRules(authors: Iterable<AuthorHistory>, context: OriginalsRulesContext = {}): Omit<Specialisation, "versions" | "versionParameter"> {
   const byDid = histories(authors);
   const named = new WeakMap<LogEntry, Named>();
+  const parents: ParentViews = context.parents ?? (() => undefined);
+
+  /** The entry's `parent` member, when it names one (checked with the state). */
+  const parentOf = (entry: LogEntry): ParentRef | undefined => {
+    const asset = entry.state.asset;
+    return isJsonObject(asset) && asset.parent !== undefined ? checkParent(asset.parent) : undefined;
+  };
+
+  /**
+   * P5.24: the grant `editor` inherits from the parent Original at the entry's pin, or undefined.
+   * Needing it without the parent's log through the pin is incomplete evidence (P5.25), and a pin
+   * at the parent's deactivation grants nothing, rejected when the entry relies on it.
+   */
+  const inherited = (entry: LogEntry, editor: string): { grant?: EditorGrant; parent?: ParentRef; deactivated?: boolean } => {
+    const parent = parentOf(entry);
+    if (!parent) return {};
+    const found = lookupPin(parents(parent.did), parent.versionId);
+    if (found.kind !== "found") pinFailure(found, parent);
+    if (found.state.asset.status === "deactivated") return { parent, deactivated: true };
+    const state = entry.state as unknown as EntryState;
+    const grant = inheritedGrant(found.state, editor, { id: state.id, author: state.author, asset: state.asset });
+    return { parent, ...(grant ? { grant } : {}) };
+  };
+
+  /**
+   * The author reference `proof` is by: the author's, or for a set Original the signer reference
+   * at the proof's position (P5.22). Who may sign is judged from the state first
+   * (P5.19-P5.21), before any signer evidence is looked up, so a signer outside the set is
+   * rejected, never reported as missing evidence.
+   */
+  const authorSigner = (entry: LogEntry, previous: VerifiedEntry | undefined, proof: DataIntegrityProof, role: "author" | "editor"): AuthorRef | undefined => {
+    const author = checkAuthorMember(entry.state.author);
+    const parent = previous?.entry.state as unknown as EntryState | undefined;
+    const set = Array.isArray(author) || (parent !== undefined && Array.isArray(parent.author));
+    if (!set) {
+      const ref = author;
+      if (previous) {
+        const genesisAuthor = (previous.entry.state.author as JsonObject | undefined)?.did;
+        if (ref.did !== genesisAuthor) fail("invalid-evidence", "AUTHOR_DID_CHANGED", "the author DID is fixed at genesis (P5.8)");
+      }
+      authorMethod(ref.did);
+      if (role === "editor") return undefined;
+      if (entry.proof.length !== 1) fail("invalid-evidence", "PROOF_COUNT", "an entry carries exactly one proof, by its author (P5.2)");
+      return ref;
+    }
+    // An editor entry carries its parent's author member unchanged (P5.16): the editor hook's limit checks it.
+    if (role === "editor") return undefined;
+    checkEntrySigners(entry.state, parent);
+    const refs = author as AuthorRef[];
+    if (entry.proof.length !== refs.length) {
+      fail("invalid-evidence", "PROOF_COUNT", `a set Original's author entry carries one proof per signer reference: ${refs.length}, not ${entry.proof.length} (P5.22)`);
+    }
+    const ref = refs[entry.proof.indexOf(proof)];
+    authorMethod(ref.did);
+    return ref;
+  };
 
   /** The key `signer` authorizes for `proof` at the version it names: the author's, or an editor's (P5.3, P5.18). */
   const signerKey = (entry: LogEntry, previous: VerifiedEntry | undefined, proof: DataIntegrityProof, role: "author" | "editor"): Promise<string> => {
-    const ref = checkAuthorRef(entry.state.author);
-    if (previous) {
-      const genesisAuthor = (previous.entry.state.author as JsonObject | undefined)?.did;
-      if (ref.did !== genesisAuthor) fail("invalid-evidence", "AUTHOR_DID_CHANGED", "the author DID is fixed at genesis (P5.8)");
-    }
-    authorMethod(ref.did);
     const editor = role === "editor";
-    const signer: AuthorRef = editor ? checkEditorRef(entry.state.editor) : ref;
+    const ref = authorSigner(entry, previous, proof, role);
+    const signer: AuthorRef = editor ? checkEditorRef(entry.state.editor) : ref!;
     if (proof.verificationMethod !== signer.verificationMethod) {
       fail("author-binding", editor ? "SIGNER_VM_MISMATCH" : "AUTHOR_VM_MISMATCH", `the proof's verificationMethod must be the ${role} verification method the entry names (P5.2)`);
     }
     const history = byDid.get(signer.did);
     if (!history) {
       if (editor) fail("incomplete-evidence", "EDITOR_HISTORY_MISSING", `no verified history for editor DID ${signer.did} (P7.1, P5.6)`, { did: signer.did, role: "editor" });
-      fail("incomplete-evidence", "AUTHOR_HISTORY_MISSING", `no verified history for author DID ${ref.did}`, { did: ref.did, role: "author" });
+      fail("incomplete-evidence", "AUTHOR_HISTORY_MISSING", `no verified history for author DID ${signer.did}`, { did: signer.did, role: "author" });
     }
     // P5.8, P5.18: per signer identity, never older than the version its own most recent earlier
     // entry named, ordered by the signer DID's own history: versionId number, or chain order
@@ -122,7 +216,10 @@ export function originalsRules(authors: Iterable<AuthorHistory>): Omit<Specialis
       fail("deactivated", "SIGNER_VERSION_DEACTIVATED", `${signer.did} is deactivated at version ${signer.versionId}; an entry cannot name it (P6.5, P5.18)`, { did: signer.did, role });
     }
     const key = authorKey(version, signer);
-    named.set(entry, new Map([...through, [identity, signer.versionId]]));
+    // Each signer of a set Original's entry adds its own identity's versionId (P5.8 per identity,
+    // P5.22), starting afresh at the first proof: an entry can be verified again after another parent.
+    const base = proof === entry.proof[0] ? through : (named.get(entry) ?? through);
+    named.set(entry, new Map([...base, [identity, signer.versionId]]));
     return Promise.resolve(key);
   };
 
@@ -130,7 +227,10 @@ export function originalsRules(authors: Iterable<AuthorHistory>): Omit<Specialis
     name: "originals",
     // P14.2: at most three fractional digits, and UTC written as Z.
     versionTime: { fractionalDigits: 3, utc: "Z" },
-    maxProofs: 1,
+    // One proof per signer: one for a single-author or editor entry (P5.2, VH-Log PR 11), one
+    // per signer reference of a set Original's author entry (P5.22), checked by the key hook
+    // and again with the state.
+    maxProofs: ORIGINALS_LIMITS.authors,
     keys: {
       kind: "controller",
       authorize: ({ entry, previous, proof }) => signerKey(entry, previous, proof, "author"),
@@ -145,15 +245,55 @@ export function originalsRules(authors: Iterable<AuthorHistory>): Omit<Specialis
         recordOf: (entry) => (isJsonObject(entry.state.asset) ? entry.state.asset.editors : undefined),
         // P5.16, P5.17: the grant in the parent's state decides before any editor evidence is looked up,
         // so an editor with no grant is rejected, never reported as missing evidence (C12-05).
-        lists: (record, editor) => Array.isArray(record) && record.some((g) => isJsonObject(g) && g.did === editor),
+        // P5.24: or an inherited grant from the parent Original at the version the entry pins.
+        lists: (record, editor, { entry }) => {
+          if (Array.isArray(record) && record.some((g) => isJsonObject(g) && g.did === editor)) return true;
+          const found = inherited(entry, editor);
+          if (found.deactivated) fail("unauthorized-key", "PARENT_DEACTIVATED_AT_PIN", `the pin ${found.parent!.versionId} names the parent Original's deactivation, where it grants nothing (P5.25)`);
+          return found.grant !== undefined;
+        },
         authorize: ({ entry, previous, proof }) => signerKey(entry, previous, proof, "editor"),
         // P5.16: only the name, metadata and resource descriptor the grant allows change; the author
         // reference is the parent's and the operation is update. Judged
         // before the state's other rules, so a change outside the grant is reported as that.
-        limit: ({ entry, previous, scid, index }) => {
-          checkEditorChange(entry.state, {
-            scid, index, previous: previous?.entry.state as unknown as EntryState | undefined, deactivatedParameter: entry.parameters.deactivated === true,
+        limit: ({ entry, previous, scid, index, editor }) => {
+          const parentState = previous?.entry.state as unknown as EntryState | undefined;
+          const direct = parentState?.asset.editors?.find((g) => g.did === editor);
+          const from = inherited(entry, editor);
+          const source = checkEditorChange(entry.state, {
+            scid, index, previous: parentState, deactivatedParameter: entry.parameters.deactivated === true,
+            ...(from.grant ? { inherited: from.grant } : {}),
           });
+          if (!source || !parentState) return;
+          // P5.28: one grant allows the whole change, within its scope when it has one; a direct grant first.
+          const state = entry.state as unknown as EntryState;
+          const candidates: GrantUse[] = [
+            ...(direct && outsideGrant(direct, state.asset, parentState.asset) === null ? [{ source: "direct" as const, grant: direct }] : []),
+            ...(from.grant && outsideGrant(from.grant, state.asset, parentState.asset) === null ? [{ source: "inherited" as const, grant: from.grant, parent: from.parent! }] : []),
+          ];
+          const changes = state.asset.resource.digest !== parentState.asset.resource.digest;
+          let unchecked: Extract<ScopeCheck, { status: "unchecked" }> | undefined;
+          let outside: Extract<ScopeCheck, { status: "outside" }> | undefined;
+          for (const use of candidates) {
+            const scope = use.grant.scope;
+            if (!scope || !changes) {
+              context.grants?.set(entry, scope ? { ...use, scope: { type: scope.type, status: "not-required" } } : use);
+              return;
+            }
+            const result = checkScopeChange(scope, parentState.asset.resource, state.asset.resource, context.scopes?.lookup ?? (() => undefined), context.scopes?.views ?? {});
+            for (const d of result.read) context.scopes?.read?.add(d);
+            if (result.status === "checked") {
+              context.grants?.set(entry, { ...use, scope: { type: scope.type, status: "checked" } });
+              return;
+            }
+            if (result.status === "unchecked") unchecked ??= result;
+            else outside ??= result;
+          }
+          if (unchecked) {
+            for (const d of unchecked.missing ?? []) context.scopes?.missing?.add(d);
+            fail("incomplete-evidence", "SCOPE_UNCHECKED", `${editor}'s ${unchecked.type} scope is unchecked: ${unchecked.message}; the entry is not verified as authorized (P5.28)`, { type: unchecked.type, reason: unchecked.reason, missing: unchecked.missing ?? [], role: "scope" });
+          }
+          fail("outside-grant", "SCOPE_OUTSIDE", `${editor}'s ${outside!.type} scope does not allow ${outside!.outside.join(", ")} (P5.28, P5.29)`, { type: outside!.type, outside: outside!.outside });
         },
       },
     },
@@ -172,6 +312,13 @@ export function originalsRules(authors: Iterable<AuthorHistory>): Omit<Specialis
         // The editor rules run through the engine's editor hook (`keys.editors.limit`).
         editorRules: false,
       });
+      // P5.24, P5.25: every entry's pin is checked, not only those relying on an inherited grant.
+      const parent = parentOf(entry);
+      if (parent) checkPin(parents(parent.did), parent, previous ? parentOf(previous.entry) : undefined);
+      // P5.2, P5.22 (P5.19): one proof per signer, also when the signers' authorization is set aside.
+      if (entry.state.editor === undefined && entry.proof.length !== authorRefsOf(entry.state as unknown as EntryState).length) {
+        fail("invalid-evidence", "PROOF_COUNT", "an author entry carries one proof per signer reference (P5.2, P5.22)");
+      }
     },
   };
 }
@@ -275,8 +422,8 @@ function checkProofMembers(proof: unknown): void {
   }
 }
 
-export function originalsSpecialisation(authors: Iterable<AuthorHistory>): Specialisation {
-  return { ...originalsRules(authors), versionParameter: "method", versions: { [ORIGINALS_METHOD]: ORIGINALS_1_0 } };
+export function originalsSpecialisation(authors: Iterable<AuthorHistory>, context: OriginalsRulesContext = {}): Specialisation {
+  return { ...originalsRules(authors, context), versionParameter: "method", versions: { [ORIGINALS_METHOD]: ORIGINALS_1_0 } };
 }
 
 /**
@@ -294,7 +441,8 @@ export function deriveDocument(entries: VerifiedEntry[]): JsonObject {
   return {
     "@context": ["https://www.w3.org/ns/did/v1"],
     id: state.id,
-    controller: state.author.did,
+    // A set Original's controller is its member array at that version (P14.9).
+    controller: state.asset.authors ? state.asset.authors.dids : (state.author as AuthorRef).did,
     ...(state.asset.aliases.length > 0 ? { alsoKnownAs: state.asset.aliases } : {}),
     service: [service],
   };

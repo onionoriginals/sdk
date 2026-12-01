@@ -34,6 +34,7 @@ import {
   verifyLogText,
   type CopyReport,
   type LogCopy,
+  type LogEntry,
   type LogLimits,
   type LogVerification,
   type VerifiedEntry,
@@ -43,8 +44,12 @@ import { anchoringIndex, assembleFromBitcoin, type AnchoringReport, type Ownersh
 import { chainOrder, type ChainPosition, type SatEvidence } from "./btco.js";
 import { authorKey, stillAuthorized, verifyAuthorHistory, versionNumberOf, type AuthorDidEvidence, type AuthorHistory, type EvidenceSource } from "./author.js";
 import { didWebvhLogUrl } from "../webvh/index.js";
-import { deriveDocument, exactNumberError, originalsSpecialisation } from "./profile.js";
-import { ORIGINALS_LIMITS, ORIGINALS_METHOD, resourceDigest, signerOf, type AssetState, type EntryState } from "./state.js";
+import { NATIVE_SHA256_MIN_BYTES, bytesView } from "../crypto/index.js";
+import { deriveDocument, exactNumberError, originalsSpecialisation, type GrantUse } from "./profile.js";
+import { acceptedHeadAt, inheritedGrant, pinNumber, type ParentView } from "./parent.js";
+import { DEFAULT_SCOPE_VIEWS, checkScopeChange, type ObjectLookup, type ScopeViews } from "./scope.js";
+import { canonicalize } from "../json/index.js";
+import { ORIGINALS_LIMITS, ORIGINALS_METHOD, authorRefsOf, governingSet, outsideGrant, resourceDigest, resourceDigestAsync, signersOf, type AssetState, type EntryState, type GrantSource, type ParentRef } from "./state.js";
 
 export interface VerifyOriginalOptions {
   /**
@@ -60,6 +65,18 @@ export interface VerifyOriginalOptions {
    * from the sat itself (P9.17, P9.18); these add the others.
    */
   bytes?: Record<string, Uint8Array> | ((digest: string) => Uint8Array | undefined);
+  /**
+   * Resource versions the caller holds whose bytes were checked against their
+   * digest when they were stored (P4.3), and kept unchanged since: the size
+   * of those bytes, or undefined. For a content-addressed store that hashes
+   * what it keeps, so held bytes need not be read and hashed on every
+   * verification (owner decision, 9 November 2026: checked when stored is a
+   * checked version). A version is reported `verified` when that size is its
+   * descriptor's, `mismatch` otherwise, exactly as if its bytes had been
+   * supplied. Bytes in `bytes`, or on an anchoring sat, take precedence and
+   * are always hashed.
+   */
+  checked?: (digest: string) => number | undefined;
   /** Verify this exact checkpoint instead of the head (P3.2). */
   checkpoint?: string;
   /** Other copies of the asset log, compared with the supplied one (VH-Log "Comparing Copies"). */
@@ -77,8 +94,64 @@ export interface VerifyOriginalOptions {
    * compared and otherwise ignored.
    */
   bitcoin?: SatEvidence[];
+  /**
+   * The parent Originals' evidence (P5.25, P7.1): for a child Original, its
+   * parent's log through the highest pin, and that parent's own parent in
+   * turn. Their signers' histories go in `authors` with the child's. Without
+   * it, a child's result is incomplete, never a pass.
+   */
+  parents?: ParentEvidence[];
+  /**
+   * The path and item views this verifier implements, by media type (P5.29).
+   * Default: the code tree's path view and the reference item list's item
+   * view (`DEFAULT_SCOPE_VIEWS`). A scope on a media type with no view here
+   * is unchecked, never allowed (P5.28). Objects a view needs come from
+   * `bytes`.
+   */
+  scopeViews?: ScopeViews;
   now?: number | Date;
   limits?: LogLimits & { maxAuthorVersions?: number };
+}
+
+/**
+ * One parent Original's evidence (P5.25): its asset log and any other copies,
+ * or for an anchored parent what indexes read from its anchoring sat (P5.27).
+ */
+export interface ParentEvidence {
+  /** The parent Original's did:vh. */
+  did: string;
+  log?: string | unknown[];
+  copies?: LogCopy[];
+  bitcoin?: SatEvidence[];
+}
+
+/** Which grant authorized an editor entry (P5.24): direct or inherited, and for an inherited one the parent version it relied on. */
+export interface GrantReport {
+  versionId: string;
+  editor: string;
+  source: GrantSource;
+  parent?: ParentRef;
+  /** For a scoped grant (P5.28): its type, and whether this entry's change was checked against it or did not need to be. */
+  scope?: { type: string; status: "checked" | "not-required" };
+}
+
+/**
+ * The parent Original a child names, and what the verifier knows of it
+ * (P5.24–P5.27). `status` is `missing` when the parent's log was not supplied
+ * and `incomplete` when it was but does not reach a pin, or its own evidence
+ * is incomplete. `anchoring` says whether P5.27 was checked for the child's
+ * inscriptions: `not-checked` when no held parent state names its sat.
+ */
+export interface ParentAuthorityReport {
+  did: string;
+  status: "verified" | "missing" | "incomplete" | "invalid" | "limit-exceeded";
+  /** The distinct pins of the checkpoint's prefix, oldest first. */
+  pins: string[];
+  anchored: boolean;
+  forked: boolean;
+  /** The parent's latest verified versionId, null when it is forked or none verified (P5.26). */
+  latestVersionId: string | null;
+  anchoring: "checked" | "not-checked" | "not-applicable";
 }
 
 export interface RetainedVersions {
@@ -161,10 +234,38 @@ export interface ValidAsOf {
  */
 export interface HistoricalAuthorization {
   versionId: string;
-  /** The signer DID: the author, or the editor of an editor entry. */
+  /** The signer DID: the author, or the editor of an editor entry; for a set Original's author entry, the first signer that is no longer current. */
   did: string;
   role: "author" | "editor";
-  reason: "key-not-in-latest-signer-document" | "author-did-deactivated" | "signer-did-deactivated";
+  reason: HistoricalReason;
+  /**
+   * A set Original's author entry (P5.23): the
+   * parent's threshold, which too few of its signers still meet, and each
+   * signer that no longer does, with why.
+   */
+  threshold?: number;
+  signers?: Array<{ did: string; reason: HistoricalReason }>;
+  /** An editor entry authorized only by an inherited grant (P5.26): the parent and the pin it relied on. */
+  parent?: ParentRef;
+}
+
+export type HistoricalReason =
+  | "key-not-in-latest-signer-document"
+  | "author-did-deactivated"
+  | "signer-did-deactivated"
+  /** P5.26: an inherited grant the parent's latest verified state no longer grants (removed or narrowed). */
+  | "inherited-grant-revoked"
+  /** P5.26: the parent Original is deactivated in its latest verified state. */
+  | "parent-deactivated"
+  /** P5.26: the parent Original has divergent valid branches, so no latest state. */
+  | "parent-forked";
+
+/** Who signed an entry (P5.19): its author, each signer of a set Original's author entry, or its editor. */
+export interface SignedBy {
+  versionId: string;
+  role: "author" | "editor";
+  /** The signer DIDs, in proof order. */
+  dids: string[];
 }
 
 /** Divergent valid histories of one Original. No branch is current (Q5). */
@@ -238,7 +339,27 @@ export interface OriginalsReport {
      * `status` is incomplete when the author's or any editor's evidence is.
      */
     editors: SignerEvidence[];
+    /**
+     * Each author DID that signed a verified entry, or whose missing history
+     * stopped verification: the one author, or each member of a set Original
+     * that signed (P5.19; P7.1). For a set Original the single-author
+     * fields above are null, and `status` is incomplete when any member's
+     * evidence is.
+     */
+    authors: SignerEvidence[];
   };
+  /** Who signed each verified entry through the checkpoint, oldest first (P5.19). */
+  signedBy: SignedBy[];
+  /** For each editor entry through the checkpoint, the grant that authorized it, direct or inherited (P5.24). */
+  grants: GrantReport[];
+  /** The parent Original a child names (P5.24–P5.27); null for an Original with no parent. */
+  parentAuthority: ParentAuthorityReport | null;
+  /**
+   * The objects scope checks read, beyond the resource versions, and those
+   * they needed but were not supplied (P5.28, P7.1): what a complete package
+   * must include.
+   */
+  scopeObjects: { read: string[]; missing: string[] };
   /**
    * Content availability, reported separately (P7.4): `partial` lists the missing resource
    * versions and is not a verification failure (P7.3, P9.18); `digest-failure` is.
@@ -390,6 +511,13 @@ function checkLogForm(text: string): void {
   if (bad) throw new OriginalsError("invalid-evidence", "LOG_LINE_FORMAT", "the asset log is not compact JSON Lines, each line ending in one LF (P14.2)");
 }
 
+/**
+ * The most memory native hashing adds to one verification. Each version hashed natively costs
+ * twice its size: the private copy, held until every version is read, and WebCrypto's own copy
+ * of its input. Past the budget, versions are hashed with noble from a view, as before.
+ */
+const NATIVE_DIGEST_BUDGET = 64 * 1024 * 1024;
+
 function lookup(bytes: VerifyOriginalOptions["bytes"], digest: string): Uint8Array | undefined {
   if (!bytes) return undefined;
   return typeof bytes === "function" ? bytes(digest) : (Object.prototype.hasOwnProperty.call(bytes, digest) ? bytes[digest] : undefined);
@@ -401,16 +529,50 @@ function lookup(bytes: VerifyOriginalOptions["bytes"], digest: string): Uint8Arr
  * inscribed on the anchoring sat is read from there, already checked against its descriptor;
  * earlier ones need `bytes` (P9.17, P9.18; originals-spec #53).
  */
-function resourceVersions(prefix: VerifiedEntry[], bytes: VerifyOriginalOptions["bytes"], onSat: ReadonlyMap<string, Uint8Array>): ResourceVersion[] {
-  const out: ResourceVersion[] = [];
+function resourceVersions(prefix: VerifiedEntry[], bytes: VerifyOriginalOptions["bytes"], onSat: ReadonlyMap<string, Uint8Array>, checked?: VerifyOriginalOptions["checked"]): Promise<ResourceVersion[]> {
+  // Every version's bytes are looked up and read in one synchronous pass, in version order, as
+  // when each was hashed in turn: nothing is awaited until all of them are read, and
+  // `resourceDigestAsync` reads (or copies) its input when called. A `bytes` callback, or a view
+  // it returned, that changes after the call cannot change the report.
+  //
+  // A version hashed natively is copied first, and every copy is held until the pass ends. Past
+  // NATIVE_DIGEST_BUDGET bytes of copies, a version is hashed with noble in the pass instead, as
+  // before: the same digest, read at the same moment, without another copy.
+  let budget = NATIVE_DIGEST_BUDGET;
+  const pending: Array<{ version: Omit<ResourceVersion, "bytes">; check: "verified" | "missing" | "mismatch" | Promise<string> }> = [];
   for (const v of prefix) {
     const state = v.entry.state as unknown as EntryState;
     if (state.transitions.length === 0) continue;
     const d = state.asset.resource;
     const inscribed = onSat.get(d.digest);
     const supplied = inscribed ?? lookup(bytes, d.digest);
-    const check = supplied === undefined ? "missing" : supplied.length === d.size && resourceDigest(supplied) === d.digest ? "verified" : "mismatch";
-    out.push({ version: out.length + 1, digest: d.digest, mediaType: d.mediaType, size: d.size, versionId: v.entry.versionId, bytes: check, onBitcoin: inscribed !== undefined });
+    // Held bytes checked when stored: matching their digest, so they match the descriptor exactly when the size does (P4.3).
+    const held = supplied === undefined ? checked?.(d.digest) : undefined;
+    // Read now through the array's internal slots (`bytesView`, no copy): the size is checked before
+    // anything is copied, and the verdict is for exactly the bytes hashed. Not a Uint8Array of any
+    // realm: handled as before.
+    const view = supplied === undefined ? undefined : bytesView(supplied);
+    const size = view?.length;
+    const native = view !== undefined && size === d.size && size >= NATIVE_SHA256_MIN_BYTES && 2 * size <= budget;
+    if (native) budget -= 2 * size;
+    const check =
+      supplied === undefined ? (held === undefined ? "missing" : held === d.size ? "verified" : "mismatch")
+      : view === undefined ? (supplied.length !== d.size ? "mismatch" : Promise.resolve(resourceDigest(supplied)))
+      : size !== d.size ? "mismatch"
+      // The same SHA-256 as resourceDigest, natively where the platform has it (sha256Async copies first).
+      : native ? resourceDigestAsync(view)
+      // Small or over the budget: hashed now with noble, from the view, without a copy.
+      : Promise.resolve(resourceDigest(view));
+    pending.push({ version: { version: pending.length + 1, digest: d.digest, mediaType: d.mediaType, size: d.size, versionId: v.entry.versionId, onBitcoin: inscribed !== undefined }, check });
+  }
+  return settleVersions(pending);
+}
+
+async function settleVersions(pending: Array<{ version: Omit<ResourceVersion, "bytes">; check: "verified" | "missing" | "mismatch" | Promise<string> }>): Promise<ResourceVersion[]> {
+  const out: ResourceVersion[] = [];
+  for (const { version: v, check } of pending) {
+    const result = typeof check === "string" ? check : (await check) === v.digest ? "verified" : "mismatch";
+    out.push({ version: v.version, digest: v.digest, mediaType: v.mediaType, size: v.size, versionId: v.versionId, bytes: result, onBitcoin: v.onBitcoin });
   }
   return out;
 }
@@ -421,7 +583,93 @@ function retainOriginal(head: string | undefined, retained: string | undefined, 
   return retained !== undefined && versionNumberOf(retained) > versionNumberOf(head) ? retained : head;
 }
 
+/**
+ * Verify an Original's log and report on it (section 7).
+ *
+ * Contract: the caller must not change `options`, or bytes it handed in or
+ * that its `bytes` callback returned, until the returned promise settles.
+ * Hashing is asynchronous (native SHA-256), so a change made while it runs
+ * may or may not be seen. The bytes are read and copied before hashing, so
+ * each version's verdict is for exactly the bytes that were read (owner
+ * decision, 10 November 2026).
+ */
 export async function verifyOriginal(options: VerifyOriginalOptions): Promise<OriginalsReport> {
+  return (await verifyWith(options, { views: new Map(), building: new Set() })).report;
+}
+
+/** The parent views built for one verification, shared by its nested parents (P5.25). */
+interface ParentCache {
+  views: Map<string, ParentView>;
+  building: Set<string>;
+}
+
+/** The did:vh a parent's evidence names in its genesis, when its log is supplied. */
+function genesisParent(log: VerifiedEntry[]): string | undefined {
+  const asset = (log[0]?.entry.state as unknown as EntryState | undefined)?.asset;
+  return asset?.parent?.did;
+}
+
+/**
+ * P5.25: verify each parent Original's evidence as an Original under this
+ * profile, with its own signer evidence and its own parents, once per
+ * verification. A cycle leaves the parent it returns to unheld (missing).
+ */
+async function buildParentViews(options: VerifyOriginalOptions, cache: ParentCache): Promise<void> {
+  for (const ev of options.parents ?? []) {
+    if (cache.views.has(ev.did) || cache.building.has(ev.did)) continue;
+    cache.building.add(ev.did);
+    try {
+      const base = { authors: options.authors, ...(options.parents ? { parents: options.parents } : {}), ...(options.now !== undefined ? { now: options.now } : {}), ...(options.limits ? { limits: options.limits } : {}) };
+      const main = await verifyWith({ ...base, ...(ev.log !== undefined ? { log: ev.log } : {}), ...(ev.copies ? { copies: ev.copies } : {}), ...(ev.bitcoin ? { bitcoin: ev.bitcoin } : {}) }, cache);
+      if (main.report.original !== ev.did) continue;
+      const anchored = main.report.anchoring?.status === "anchored";
+      const branches = [main.entries];
+      if (!anchored) {
+        for (const copy of ev.copies ?? []) {
+          const other = await verifyWith({ ...base, log: copy.log }, cache);
+          if (other.report.original === ev.did && other.entries.length > 0) branches.push(other.entries);
+        }
+      }
+      const forked = main.report.fork !== null;
+      const longest = anchored ? main.entries : branches.reduce((a, b) => (b.length > a.length ? b : a));
+      const positions = new Map((ev.bitcoin ?? []).flatMap((e) => e.inscriptions.map((i) => [i.id, i] as const)));
+      const anchoring = main.report.anchoring;
+      const accepted = anchored && anchoring?.anchor
+        ? [anchoring.anchor, ...anchoring.accepted].flatMap((p) => {
+          const at = positions.get(p.inscription);
+          return at ? [{ versionId: p.versionId, position: at }] : [];
+        })
+        : undefined;
+      const sat = branches.flat().map((v) => (v.entry.state as unknown as EntryState).asset?.aliases?.find((a) => a.startsWith("did:btco:"))).find((x) => x !== undefined);
+      const above = genesisParent(main.entries);
+      const status = main.report.history.status;
+      cache.views.set(ev.did, {
+        did: ev.did,
+        branches,
+        anchored,
+        forked,
+        latest: forked || longest.length === 0 ? null : (longest[longest.length - 1].entry.state as unknown as EntryState),
+        status: status === "valid" ? "verified" : status,
+        depth: 1 + (above ? (cache.views.get(above)?.depth ?? 0) : 0),
+        ...(sat ? { sat } : {}),
+        ...(accepted ? { accepted } : {}),
+      });
+    } finally {
+      cache.building.delete(ev.did);
+    }
+  }
+}
+
+async function verifyWith(options: VerifyOriginalOptions, cache: ParentCache): Promise<{ report: OriginalsReport; entries: VerifiedEntry[] }> {
+  await buildParentViews(options, cache);
+  const grants = new WeakMap<object, GrantUse>();
+  // P5.28: resource and object bytes for scope checks, from `bytes` and, once read, the anchoring sat.
+  const fromSat = new Map<string, Uint8Array>();
+  const scopeLookup: ObjectLookup = (digest) => lookup(options.bytes, digest) ?? fromSat.get(digest);
+  const scopes = { lookup: scopeLookup, views: options.scopeViews ?? DEFAULT_SCOPE_VIEWS, read: new Set<string>(), missing: new Set<string>() };
+  /** Child entries whose pin P5.27 checked at their inscription; P5.26 does not apply to them. */
+  const pinChecked = new Set<string>();
+  let parentAnchoring: ParentAuthorityReport["anchoring"] = "not-applicable";
   const reasons: string[] = [];
   const histories: AuthorHistory[] = [];
   const identityFailures: Array<{ code: string; message: string }> = [];
@@ -465,7 +713,7 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
   }
 
   const verifyOptions = {
-    specialisation: originalsSpecialisation(histories),
+    specialisation: originalsSpecialisation(histories, { parents: (did) => cache.views.get(did), grants, scopes }),
     now: options.now,
     limits: { maxEntries: ORIGINALS_LIMITS.entries, maxEntryBytes: ORIGINALS_LIMITS.entryBytes, ...options.limits },
   };
@@ -485,9 +733,37 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
   if (onSats || (raw && anchoringIndex(raw) >= 0)) {
     const previousAnchor = options.retained?.anchor;
     const previousHead = options.retained?.original;
+    // P5.27: a child entry inscribed while its parent is anchored pins no older than the parent's
+    // accepted head at that inscription. Without a held parent state naming the parent's sat, the
+    // parent's anchoring is not checked and P5.26 applies instead.
+    const atInscription = (entry: LogEntry, at: ChainPosition) => {
+      const asset = (entry.state as unknown as EntryState).asset;
+      const pin = isJsonObject(asset) ? asset.parent : undefined;
+      if (!pin) return null;
+      const view = cache.views.get(pin.did);
+      if (!view?.sat) {
+        if (parentAnchoring === "not-applicable") parentAnchoring = "not-checked";
+        return null;
+      }
+      const waits = { unverifiable: { did: pin.did, versionId: pin.versionId } };
+      if (!view.anchored || !view.accepted) return waits;
+      const head = acceptedHeadAt(view, at);
+      if (head === undefined) return null;
+      parentAnchoring = "checked";
+      const log = view.branches[0];
+      const k = log.findIndex((v) => v.entry.versionId === pin.versionId);
+      if (k < 0) return pinNumber(pin.versionId) <= log.length ? "parent-pin-not-accepted" as const : waits;
+      if (k + 1 < head) return "parent-pin-behind-parent-head" as const;
+      pinChecked.add(entry.versionId);
+      return null;
+    };
     assembly = await assembleFromBitcoin(raw, options.bitcoin ?? [], (entries, o) => verifyLog(entries, { ...verifyOptions, ...o }), histories, {
       ...(previousAnchor ? { previousAnchor } : {}),
       ...(previousHead !== undefined ? { previousHead } : {}),
+      atInscription,
+      onBodies: (bodies: ReadonlyMap<string, Uint8Array>) => {
+        for (const [digest, body] of bodies) fromSat.set(digest, body);
+      },
     });
     input = assembly.entries;
   }
@@ -498,7 +774,7 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
   const anchorLog = onBitcoin ? assembly!.entries.slice(0, anchoringIndex(assembly!.entries) + 1) : Array.isArray(input) ? input : raw ?? [];
   const signedBy = (did: string) => anchorLog.some((e) => {
     const state = (e as { state?: unknown } | null)?.state;
-    return isJsonObject(state) && signerOf(state as unknown as EntryState)?.ref?.did === did;
+    return isJsonObject(state) && state.author !== undefined && signersOf(state as unknown as EntryState).refs.some((r) => isJsonObject(r) && r.did === did);
   });
   for (const held of heldBack) {
     const at = onBitcoin ? assembly?.anchorPosition : undefined;
@@ -535,7 +811,10 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
   // Anchored ordering only for what Bitcoin accepted: the anchor and the inscriptions after it.
   const inscribed = new Set(onBitcoin ? [onBitcoin.anchor!.versionId, ...onBitcoin.accepted.map((a) => a.versionId)] : []);
   const anchored = (v: VerifiedEntry | undefined) => v !== undefined && inscribed.has(v.entry.versionId);
-  const authorDid = head ? (head.entry.state as unknown as EntryState).author.did : null;
+  // A set Original has no one author: its members' evidence is in `identityEvidence.authors` (P5.19).
+  const headState = head ? (head.entry.state as unknown as EntryState) : undefined;
+  const signerSet = headState !== undefined && Array.isArray(headState.author);
+  const authorDid = headState && !signerSet ? (headState.author as { did: string }).did : null;
   const history = authorDid ? histories.find((h) => h.did === authorDid) : undefined;
   const latest = history?.versions[history.versions.length - 1];
   const obtainedOf = (did: string | null): IdentityObtained => obtained(did, options.authors, histories);
@@ -571,7 +850,7 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
   if (log.failure?.error.category === "incomplete-evidence" && typeof stoppedAt === "string" && log.failure.error.details?.role === "editor" && !editorDids.includes(stoppedAt)) {
     editorDids.push(stoppedAt);
   }
-  const editors: SignerEvidence[] = editorDids.map((did) => {
+  const evidenceOf = (did: string): SignerEvidence => {
     const h = histories.find((x) => x.did === did);
     const last = h?.versions[h.versions.length - 1];
     const stopped = stoppedAt === did ? { code: log.failure!.error.code, message: log.failure!.error.message } : undefined;
@@ -586,7 +865,22 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
       deactivated: last?.deactivated ?? false,
       ...(failure ? { failure } : {}),
     };
-  });
+  };
+  const editors: SignerEvidence[] = editorDids.map(evidenceOf);
+  // The author DIDs relied on (P5.19): the one author, or each member that signed a verified
+  // entry of a set Original, and one whose missing history stopped verification.
+  const authorDids: string[] = [];
+  if (signerSet) {
+    for (const v of log.entries) {
+      const state = v.entry.state as unknown as EntryState;
+      if (state.editor) continue;
+      for (const r of authorRefsOf(state)) if (!authorDids.includes(r.did)) authorDids.push(r.did);
+    }
+  }
+  if (log.failure?.error.category === "incomplete-evidence" && typeof stoppedAt === "string" && log.failure.error.details?.role === "author" && (signerSet || head === undefined) && !authorDids.includes(stoppedAt)) {
+    authorDids.push(stoppedAt);
+  }
+  const authors: SignerEvidence[] = signerSet || authorDids.length > 0 ? authorDids.map(evidenceOf) : authorDid ? [evidenceOf(authorDid)] : [];
 
   let selected: VerifiedEntry | undefined = head;
   if (options.checkpoint !== undefined) {
@@ -596,9 +890,11 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
   }
   const prefix = selected ? log.entries.slice(0, selected.versionNumber) : [];
   // Only an anchor's sat supplies bytes: what Bitcoin accepted, never an ignored inscription (P9.17).
-  const versions = resourceVersions(prefix, options.bytes, onBitcoin ? assembly!.bytes : new Map());
-  const missing = versions.filter((v) => v.bytes === "missing");
-  const mismatched = versions.filter((v) => v.bytes === "mismatch");
+  // Every version's bytes are read here, as before; their digests are awaited below, together with
+  // the aliases, where the report was already awaited. What was read between the two (the retained
+  // anchor and version, the identity evidence, the aliases and `now`) is still read before anything
+  // is awaited: a `bytes` callback cannot change it, as before.
+  const checking = resourceVersions(prefix, options.bytes, onBitcoin ? assembly!.bytes : new Map(), options.checked);
   const state = selected ? (selected.entry.state as unknown as EntryState) : undefined;
 
   const bindingFailed = failure && (failure.category === "author-binding" || failure.category === "unauthorized-key" || failure.category === "outside-grant");
@@ -606,7 +902,8 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
   // the verifier has no verified copy of, or none at or after, is incomplete identity evidence (P5.6).
   const versionUnavailable = assembly?.report.ignored.some((i) => i.reason === "author-version-unavailable" || i.code === "AUTHOR_VERSION_UNAVAILABLE") ?? false;
   const identityIncomplete =
-    failure?.category === "incomplete-evidence" || identityFailures.length > 0 || !history || editors.some((e) => e.status === "incomplete") || versionUnavailable;
+    failure?.category === "incomplete-evidence" || identityFailures.length > 0 || (signerSet ? authors.length === 0 || authors.some((a) => a.status === "incomplete") : !history) ||
+    editors.some((e) => e.status === "incomplete") || versionUnavailable;
   // With the anchor, the inscriptions reported unverifiable: one accepted later is a reported change of head (P9.15).
   const unverifiableNow = onBitcoin?.unverifiable.map((u) => u.inscription) ?? [];
   const acceptedNow = onBitcoin?.accepted.map((a) => a.inscription) ?? [];
@@ -616,6 +913,23 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
       ...(unverifiableNow.length > 0 ? { unverifiable: unverifiableNow } : {}), ...(acceptedNow.length > 0 ? { accepted: acceptedNow } : {}),
     }
     : options.retained?.anchor;
+  const identityEvidence: OriginalsReport["identityEvidence"] = {
+    status: identityIncomplete ? "incomplete" : "complete",
+    author: authorDid ?? history?.did ?? null,
+    latestVersionId: latest?.versionId ?? null,
+    freshness: signerFreshness(authorDid),
+    obtained: obtainedOf(authorDid ?? history?.did ?? null),
+    retainedVersionId: (authorDid && retainedAuthors[authorDid]) || null,
+    deactivated: latest?.deactivated ?? false,
+    ...(identityFailures[0] ? { failure: identityFailures[0] } : {}),
+    editors,
+    authors,
+  };
+  const retainedVersionId = options.retained?.original ?? null;
+  const aliasChecks = Promise.all((state?.asset.aliases ?? []).map((did) => checkAlias(`did:vh:${log.scid}`, options.aliases?.find((a) => a.did === did), did, options.now)));
+  const [versions, aliases] = await Promise.all([checking, aliasChecks]);
+  const missing = versions.filter((v) => v.bytes === "missing");
+  const mismatched = versions.filter((v) => v.bytes === "mismatch");
   const report: OriginalsReport = {
     profile: ORIGINALS_METHOD,
     original: log.scid ? `did:vh:${log.scid}` : null,
@@ -623,17 +937,7 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
     head: head?.entry.versionId ?? null,
     history: { status: historyStatus(failure), entries: log.entries.length, ...(failure ? { failure } : {}) },
     authorBinding: { status: bindingFailed ? "failed" : !head || failure?.category === "incomplete-evidence" ? "incomplete" : "valid" },
-    identityEvidence: {
-      status: identityIncomplete ? "incomplete" : "complete",
-      author: authorDid ?? history?.did ?? null,
-      latestVersionId: latest?.versionId ?? null,
-      freshness: signerFreshness(authorDid),
-      obtained: obtainedOf(authorDid ?? history?.did ?? null),
-      retainedVersionId: (authorDid && retainedAuthors[authorDid]) || null,
-      deactivated: latest?.deactivated ?? false,
-      ...(identityFailures[0] ? { failure: identityFailures[0] } : {}),
-      editors,
-    },
+    identityEvidence,
     resources: {
       status: mismatched.length > 0 ? "digest-failure" : missing.length > 0 ? "partial" : "available",
       versions,
@@ -643,11 +947,11 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
     assetFreshness: {
       // An anchored log is the sat's, as of the read's tip (P9.13, P9.17).
       status: stale ? "stale" : onBitcoin ? "anchored" : "not-established",
-      retainedVersionId: options.retained?.original ?? null,
+      retainedVersionId,
       copies,
     },
     fork,
-    aliases: await Promise.all((state?.asset.aliases ?? []).map((did) => checkAlias(`did:vh:${log.scid}`, options.aliases?.find((a) => a.did === did), did, options.now))),
+    aliases,
     anchoring: assembly?.report ?? null,
     ownership: assembly?.owner ?? null,
     ordering: anchored(selected) ? "anchored" : "claimed",
@@ -657,7 +961,21 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
     validAsOf: null,
     // P7.9 is for entries not inscribed on an anchoring sat; those are checked at their inscription
     // time instead, and entries the anchoring inscription carries against the version they name (P9.15).
-    historicallyAuthorizedOnly: onBitcoin === null ? historicallyAuthorizedOnly(prefix, histories, authorDid) : [],
+    historicallyAuthorizedOnly: withInherited(onBitcoin === null ? historicallyAuthorizedOnly(prefix, histories, authorDid) : [], prefix, grants, pinChecked, cache, scopes),
+    signedBy: prefix.map((v) => {
+      const { role, refs } = signersOf(v.entry.state as unknown as EntryState);
+      return { versionId: v.entry.versionId, role, dids: refs.map((r) => r.did) };
+    }),
+    grants: prefix.flatMap((v) => {
+      const use = grants.get(v.entry);
+      const editor = (v.entry.state as unknown as EntryState).editor;
+      return use && editor ? [{ versionId: v.entry.versionId, editor: editor.did, source: use.source, ...(use.parent ? { parent: use.parent } : {}), ...(use.scope ? { scope: use.scope } : {}) }] : [];
+    }),
+    scopeObjects: {
+      read: [...scopes.read].filter((d) => !prefixDigests(prefix).has(d)).sort(),
+      missing: [...scopes.missing].sort(),
+    },
+    parentAuthority: parentAuthorityOf(log, prefix, failure, cache, parentAnchoring),
     current: false,
     notices: [],
     reasons,
@@ -682,11 +1000,11 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
   if (report.identityEvidence.status === "incomplete") reasons.push("identity-evidence-incomplete");
   if (fork) reasons.push("fork-unresolved");
   if (report.assetFreshness.status === "stale") reasons.push("asset-log-older-than-retained");
-  if (report.identityEvidence.freshness === "stale") reasons.push("author-history-older-than-retained");
+  if (report.identityEvidence.freshness === "stale" || (signerSet && authors.some((a) => a.freshness === "stale"))) reasons.push("author-history-older-than-retained");
   if (editors.some((e) => e.freshness === "stale")) reasons.push("editor-history-older-than-retained");
   // P6.5: the author DID's deactivation is reported with an unanchored result. An anchored
   // Original's accepted state stays current after it (P9.15).
-  if (report.identityEvidence.deactivated && !anchored(head)) reasons.push("author-did-deactivated");
+  if ((report.identityEvidence.deactivated || (signerSet && setDeactivated(headState, histories))) && !anchored(head)) reasons.push("author-did-deactivated");
   // P7.9: any result that includes a historically authorized entry says so.
   if (report.historicallyAuthorizedOnly.length > 0) reasons.push("historically-authorized-only");
   if (assembly?.report.status === "unverified") reasons.push("bitcoin-evidence-missing");
@@ -717,10 +1035,75 @@ export async function verifyOriginal(options: VerifyOriginalOptions): Promise<Or
   if (valid && selected) report.validAsOf = { checkpoint: selected.entry.versionId, signers: reliedOn(prefix, histories, options.authors) };
   // P7.10: only an anchored Original's state derived from its sat can be current (P9.13).
   report.current = valid && selected === head && anchored(head) && reasons.length === 0;
+  if (report.parentAuthority && report.parentAuthority.status !== "verified") reasons.push("parent-evidence-incomplete");
   if (headChange) report.notices.push("head-changed");
   if (onBitcoin && onBitcoin.unverifiable.length > 0) report.notices.push("unverifiable-inscriptions");
   if (onBitcoin && onBitcoin.ignored.some((i) => i.reason === "waiting-for-earlier-unverifiable")) report.notices.push("publications-waiting");
-  return report;
+  return { report, entries: log.entries };
+}
+
+/** The resource version digests a prefix names: not objects, which `scopeObjects` lists. */
+function prefixDigests(prefix: VerifiedEntry[]): Set<string> {
+  return new Set(prefix.map((v) => (v.entry.state as unknown as EntryState).asset.resource.digest));
+}
+
+/**
+ * The parent Original a child names, as the report states it (P5.24, P5.25):
+ * whether the verifier held its evidence, the pins of the prefix, and the
+ * parent's latest verified version.
+ */
+function parentAuthorityOf(log: LogVerification, prefix: VerifiedEntry[], failure: ReportFailure | undefined, cache: ParentCache, anchoring: ParentAuthorityReport["anchoring"]): ParentAuthorityReport | null {
+  const first = (log.entries[0]?.entry.state as unknown as EntryState | undefined)?.asset.parent;
+  const stoppedOn = failure?.code.startsWith("PARENT_") ? (log.failure?.error.details?.did as string | undefined) : undefined;
+  const did = first?.did ?? stoppedOn;
+  if (!did) return null;
+  const view = cache.views.get(did);
+  const pins: string[] = [];
+  for (const v of prefix) {
+    const pin = (v.entry.state as unknown as EntryState).asset.parent?.versionId;
+    if (pin && !pins.includes(pin)) pins.push(pin);
+  }
+  const status: ParentAuthorityReport["status"] = !view ? "missing"
+    : failure?.code === "PARENT_VERSION_MISSING" || failure?.code === "PARENT_EVIDENCE_MISSING" ? "incomplete"
+      : failure?.code === "PARENT_DEPTH" ? "limit-exceeded"
+        : view.status;
+  const latest = view?.latest;
+  const latestVersionId = latest && view ? view.branches.flatMap((b) => b).find((v) => v.entry.state === (latest as unknown))?.entry.versionId ?? null : null;
+  return { did, status, pins, anchored: view?.anchored ?? false, forked: view?.forked ?? false, latestVersionId, anchoring };
+}
+
+/**
+ * P5.26: an editor entry of a child that only an inherited grant authorizes,
+ * and whose pin P5.27 did not check at an inscription, is historically
+ * authorized only when the parent's latest verified state does not grant the
+ * same change: the grant is gone or narrowed there, that state is
+ * deactivated, or the parent is forked and has none. Its validity is
+ * unchanged; only its label is.
+ */
+function withInherited(list: HistoricalAuthorization[], prefix: VerifiedEntry[], grants: WeakMap<object, GrantUse>, checked: Set<string>, cache: ParentCache, scopes: { lookup: ObjectLookup; views: ScopeViews }): HistoricalAuthorization[] {
+  const out = [...list];
+  prefix.forEach((v, i) => {
+    const use = grants.get(v.entry);
+    const state = v.entry.state as unknown as EntryState;
+    if (use?.source !== "inherited" || !use.parent || !state.editor || checked.has(v.entry.versionId)) return;
+    const view = cache.views.get(use.parent.did);
+    const latest = view && !view.forked ? view.latest : null;
+    let reason: HistoricalReason | null = null;
+    if (!latest) reason = "parent-forked";
+    else if (latest.asset.status === "deactivated") reason = "parent-deactivated";
+    else {
+      const grant = inheritedGrant(latest, state.editor.did, { id: state.id, author: state.author, asset: state.asset });
+      const before = (prefix[i - 1].entry.state as unknown as EntryState).asset;
+      // Narrowed: the latest grant's flags, or a different scope that does not allow this change (P5.28).
+      const scopeNarrowed = grant !== undefined && canonicalize((grant.scope ?? null)) !== canonicalize((use.grant.scope ?? null)) && grant.scope !== undefined &&
+        state.asset.resource.digest !== before.resource.digest &&
+        checkScopeChange(grant.scope, before.resource, state.asset.resource, scopes.lookup, scopes.views).status !== "checked";
+      if (!grant || outsideGrant(grant, state.asset, before) !== null || scopeNarrowed) reason = "inherited-grant-revoked";
+    }
+    if (reason) out.push({ versionId: v.entry.versionId, did: state.editor.did, role: "editor", reason, parent: use.parent });
+  });
+  const order = new Map(prefix.map((v, i) => [v.entry.versionId, i]));
+  return out.sort((a, b) => (order.get(a.versionId) ?? 0) - (order.get(b.versionId) ?? 0));
 }
 
 /** The latest verified version of `did`, if any. */
@@ -729,34 +1112,71 @@ function latestOf(histories: AuthorHistory[], did: string) {
   return h?.versions[h.versions.length - 1];
 }
 
+/**
+ * P5.23: a set Original's members can no longer act together once fewer than its threshold of them
+ * are not deactivated in their latest verified state, as a single author's deactivation (P6.5,
+ * P5.18). `state` is the entry's parent entry's, which for an editor entry is also its own
+ * (PROVISIONAL in P5.23).
+ */
+function setDeactivated(state: EntryState, histories: AuthorHistory[]): boolean {
+  const set = governingSet(state);
+  const active = set.dids.filter((did) => latestOf(histories, did)?.deactivated !== true).length;
+  return active < set.threshold;
+}
+
+/** Why one signer's reference is no longer current in its signer's latest verified DID state (P7.9), or null; undefined when its history is missing. */
+function notCurrent(ref: { did: string; verificationMethod: string; versionId: string }, role: "author" | "editor", histories: AuthorHistory[]): HistoricalReason | null | undefined {
+  const h = histories.find((x) => x.did === ref.did);
+  const latest = h?.versions[h.versions.length - 1];
+  if (!h || !latest) return undefined; // missing identity evidence is reported as incomplete, not here
+  // A signer whose DID is deactivated authorizes nothing further, even if its document still lists the key.
+  if (latest.deactivated) return "signer-did-deactivated";
+  const signedWith = h.versions.find((x) => x.versionId === ref.versionId);
+  let key: string | undefined;
+  try {
+    key = signedWith ? authorKey(signedWith, ref) : undefined;
+  } catch (error) {
+    if (!(error instanceof OriginalsError)) throw error;
+  }
+  return typeof key !== "string" || !stillAuthorized(latest, ref, key) ? "key-not-in-latest-signer-document" : null;
+}
+
 /** P7.9, P6.5, P5.18: each entry of `prefix` its signer's latest verified DID state no longer authorizes. */
 function historicallyAuthorizedOnly(prefix: VerifiedEntry[], histories: AuthorHistory[], authorDid: string | null): HistoricalAuthorization[] {
   const out: HistoricalAuthorization[] = [];
   const authorDeactivated = authorDid !== null && latestOf(histories, authorDid)?.deactivated === true;
-  for (const v of prefix) {
-    const { role, ref } = signerOf(v.entry.state as unknown as EntryState);
+  for (const [i, v] of prefix.entries()) {
+    const state = v.entry.state as unknown as EntryState;
+    const { role, refs } = signersOf(state);
+    const ref = refs[0];
     const entry = { versionId: v.entry.versionId, did: ref.did, role };
     // An editor entry is subject to the author DID's deactivation exactly as an author entry is (P5.18).
     if (authorDeactivated) {
       out.push({ ...entry, reason: "author-did-deactivated" });
       continue;
     }
-    const h = histories.find((x) => x.did === ref.did);
-    const latest = h?.versions[h.versions.length - 1];
-    if (!h || !latest) continue; // missing identity evidence is reported as incomplete, not here
-    // An editor whose DID is deactivated authorizes nothing further, even if its document still lists the key.
-    if (role === "editor" && latest.deactivated) {
-      out.push({ ...entry, reason: "signer-did-deactivated" });
-      continue;
+    if (Array.isArray(state.author)) {
+      // P5.23 (C12-397): a set Original whose members can no longer act together, as a deactivated author.
+      const before = i > 0 ? (prefix[i - 1].entry.state as unknown as EntryState) : state;
+      if (setDeactivated(before, histories)) {
+        out.push({ ...entry, reason: "author-did-deactivated" });
+        continue;
+      }
+      if (role === "author") {
+        // P5.23 (C12-389): current while at least the authorizing set's threshold of its members that
+        // signed still meet P7.9; genesis, signed by every member, against its own threshold.
+        const set = governingSet(before);
+        const verdicts = refs.map((r) => ({ did: r.did, reason: notCurrent(r, "author", histories) }));
+        if (verdicts.some((x) => x.reason === undefined)) continue;
+        const current = verdicts.filter((x) => x.reason === null && set.dids.includes(x.did)).length;
+        if (current >= set.threshold) continue;
+        const stale = verdicts.filter((x): x is { did: string; reason: HistoricalReason } => typeof x.reason === "string");
+        out.push({ ...entry, did: stale[0]?.did ?? ref.did, reason: stale[0]?.reason ?? "key-not-in-latest-signer-document", threshold: set.threshold, signers: stale });
+        continue;
+      }
     }
-    const signedWith = h.versions.find((x) => x.versionId === ref.versionId);
-    let key: string | undefined;
-    try {
-      key = signedWith ? authorKey(signedWith, ref) : undefined;
-    } catch (error) {
-      if (!(error instanceof OriginalsError)) throw error;
-    }
-    if (typeof key !== "string" || !stillAuthorized(latest, ref, key)) out.push({ ...entry, reason: "key-not-in-latest-signer-document" });
+    const reason = notCurrent(ref, role, histories);
+    if (reason) out.push({ ...entry, reason });
   }
   return out;
 }
@@ -765,19 +1185,21 @@ function historicallyAuthorizedOnly(prefix: VerifiedEntry[], histories: AuthorHi
 function reliedOn(prefix: VerifiedEntry[], histories: AuthorHistory[], evidence: AuthorDidEvidence[]): SignerReliance[] {
   const out: SignerReliance[] = [];
   for (const v of prefix) {
-    const { role, ref } = signerOf(v.entry.state as unknown as EntryState);
-    if (out.some((s) => s.did === ref.did)) continue;
-    const supplied = evidence.find((e) => e.did === ref.did);
-    out.push({
-      did: ref.did,
-      role,
-      versionId: latestOf(histories, ref.did)?.versionId ?? null,
-      obtainedAt: supplied?.obtainedAt ?? null,
-      source: supplied?.source ?? null,
-      location: supplied?.retrievedFrom ?? null,
-    });
+    const { role, refs } = signersOf(v.entry.state as unknown as EntryState);
+    for (const ref of refs) {
+      if (out.some((s) => s.did === ref.did)) continue;
+      const supplied = evidence.find((e) => e.did === ref.did);
+      out.push({
+        did: ref.did,
+        role,
+        versionId: latestOf(histories, ref.did)?.versionId ?? null,
+        obtainedAt: supplied?.obtainedAt ?? null,
+        source: supplied?.source ?? null,
+        location: supplied?.retrievedFrom ?? null,
+      });
+    }
   }
-  // The author signs the genesis entry, so it comes first.
+  // The author signs the genesis entry, so it comes first; every member signs a set Original's genesis.
   return out;
 }
 

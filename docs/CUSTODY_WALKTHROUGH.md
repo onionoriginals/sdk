@@ -18,7 +18,7 @@ and the "Custody roles" section of
 
 ```sh
 bun install
-(cd packages/vh && bun run build) && (cd packages/sdk && bun run build)
+bun run build
 cd packages/host
 bun examples/custody-walkthrough.ts          # the transcript below
 bun examples/custody-walkthrough.ts --raw    # the same run with real DIDs, versionIds and times
@@ -193,7 +193,7 @@ device 1 removes the grant (author entry): accepted
 agent's further entry is refused before anything is signed: {
   "category": "unauthorized-key",
   "code": "EDITOR_NOT_GRANTED",
-  "message": "<agent> has no grant in the parent's state (P5.16, P5.17)"
+  "message": "<agent> has no grant in the parent's state, nor one inherited from a parent Original (P5.16, P5.17, P5.24)"
 }
 entries:
   <entry 1>  author  <author>#device-1 @ <author v1>

@@ -16,18 +16,23 @@
  *   inscription that no index reports as an Originals inscription cannot be
  *   an entry: it is ignored and holds back nothing after it (`couldCount`).
  * - An Originals inscription carries complete entries in its metadata (ord
- *   tag 5), as the CBOR encoding of a JSON array of entries; its body is the
- *   exact bytes of the resource version its last entry names, under that
- *   version's media type, with no content encoding. Metadata and body
- *   together are at most 350,000 bytes (P9.17, P14.12; owner decision of 1
- *   November 2026, D6, originals-spec #53). An inscription whose metadata
- *   does not decode to a JSON array is not an Originals inscription. The
- *   anchoring inscription carries the whole log from genesis through the
- *   anchoring entry, its last entry; every later one carries exactly one
- *   entry. So every anchoring inscription checks itself, and a copy of the log
- *   is never needed: one that differs from the sat's entries is ignored. The
- *   bodies of the anchor and of the inscriptions accepted after it are
- *   resource versions on Bitcoin (`Assembly.bytes`, P9.18).
+ *   tag 5), as the CBOR encoding of a JSON array of entries. Its body is set
+ *   by its last entry (P9.17, P9.30, P14.12; owner decisions of 1 and 18
+ *   November 2026, D6): the exact bytes of the preview that entry names, under
+ *   the preview's media type; or, when it names none, the exact bytes of the
+ *   resource version it names, under that version's media type, or no body at
+ *   all and no content type. A body of zero bytes is a body, the version only
+ *   when its size is 0. No body has a content encoding, and no Originals
+ *   inscription names a delegate (PROVISIONAL, P14.12). Metadata and body
+ *   together are at most 350,000 bytes. An inscription whose metadata does not
+ *   decode to a JSON array is not an Originals inscription. The anchoring
+ *   inscription carries the whole log from genesis through the anchoring
+ *   entry, its last entry; every later one carries exactly one entry. So every
+ *   anchoring inscription checks itself, and a copy of the log is never
+ *   needed: one that differs from the sat's entries is ignored. The bodies of
+ *   the anchor and of the inscriptions accepted after it that are the full
+ *   version are resource versions on Bitcoin (`Assembly.bytes`, P9.18); a
+ *   preview never is: it verifies the preview only, never the version.
  * - The anchor is the first valid anchoring inscription, in chain order,
  *   on the sat its anchoring entry names. Any other, on that sat or another,
  *   is a conflicting anchor (P9.16).
@@ -54,7 +59,7 @@ import type { LogEntry, LogVerification } from "../log/index.js";
 import { authorKey, stillAuthorized, versionNumberOf, type AuthorHistory, type AuthorVersion } from "./author.js";
 import { btcoAliasOf, chainOrder, parseBtcoAlias, readSat, type ChainPosition, type PlacementReason, type SatEvidence, type SatInscription, type SatRead } from "./btco.js";
 import { decodeCbor } from "./cbor.js";
-import { ORIGINALS_LIMITS, checkDescriptor, resourceDigest, signerOf, type AuthorRef, type EntryState, type ResourceDescriptor } from "./state.js";
+import { ORIGINALS_LIMITS, checkDescriptor, governingSet, resourceDigest, signersOf, type AuthorRef, type EntryState, type PreviewDescriptor, type ResourceDescriptor } from "./state.js";
 
 /**
  * The largest inscription, its metadata and body together, in bytes (P9.17,
@@ -100,15 +105,44 @@ function descriptorOf(entry: unknown): ResourceDescriptor | undefined {
   }
 }
 
+/** The preview an entry's state names: none, a descriptor, or `malformed` (P9.30, P14.5). */
+function previewNamedBy(entry: unknown): PreviewDescriptor | "malformed" | undefined {
+  const preview = (stateOf(entry).asset as { preview?: unknown } | undefined)?.preview;
+  if (preview === undefined) return undefined;
+  try {
+    return checkDescriptor(preview, "state.asset.preview");
+  } catch (error) {
+    if (error instanceof OriginalsError) return "malformed";
+    throw error;
+  }
+}
+
+/** What an accepted inscription's body is (P9.17): the named preview, the full version, or none. */
+export type InscriptionBody = "preview" | "version" | "none";
+
+const matches = (content: Uint8Array, d: ResourceDescriptor) => content.length === d.size && resourceDigest(content) === d.digest;
+
 /**
- * P9.17 (originals-spec #53): whether an inscription's body and content type
- * are the resource version its last entry names, or why not.
+ * P9.17, P9.30, P14.12 (owner decision, 18 November 2026): what an
+ * inscription's body is against its last entry, or why it is rejected. With a
+ * preview named, the body must be exactly that preview under its media type.
+ * With none, it must be exactly the version under its media type, or absent
+ * with no content type; a body of zero bytes is present, and is the version
+ * only when its size is 0.
  */
-function bodyMismatch(i: SatInscription, last: LogEntry): "content-type-mismatch" | "body-not-the-resource" | null {
+function bodyOf(i: SatInscription, last: LogEntry): InscriptionBody | "content-type-mismatch" | "body-not-the-resource" | "body-not-the-preview" | "content-type-without-body" {
+  const preview = previewNamedBy(last);
+  if (preview === "malformed") return "body-not-the-preview";
+  if (preview) {
+    if (i.noBody) return "body-not-the-preview";
+    if (i.mediaType !== preview.mediaType) return "content-type-mismatch";
+    return matches(i.content, preview) ? "preview" : "body-not-the-preview";
+  }
   const d = descriptorOf(last);
   if (!d) return "body-not-the-resource";
+  if (i.noBody) return i.mediaType === "" ? "none" : "content-type-without-body";
   if (i.mediaType !== d.mediaType) return "content-type-mismatch";
-  return i.content.length === d.size && resourceDigest(i.content) === d.digest ? null : "body-not-the-resource";
+  return matches(i.content, d) ? "version" : "body-not-the-resource";
 }
 
 export type IgnoredReason =
@@ -116,16 +150,28 @@ export type IgnoredReason =
   | "unconfirmed"
   /** Its metadata does not decode to a JSON array: none, or for example a did:btco DID document (P14.12). */
   | "not-an-originals-inscription"
-  /** Originals metadata on an inscription whose own body is delegated or has a content encoding (P9.14, P9.17). */
+  /** Originals metadata on an inscription whose own body has a content encoding (P9.14, P9.17). */
   | "unsupported-encoding"
+  /** Originals metadata on an inscription that names a delegate, with or without a body (P9.17, P14.12; PROVISIONAL). */
+  | "names-a-delegate"
   | "too-large"
   /** Its metadata breaks the CBOR rules of P14.12, or is an array that is not one of entries. */
   | "undecodable"
-  /** Its content type is not the `mediaType` of its last entry's resource (P9.17). */
+  /** Its content type is not the `mediaType` of the preview its last entry names, or with none named, of its resource (P9.17). */
   | "content-type-mismatch"
-  /** Its body's size or digest is not its last entry's resource descriptor's (P9.17, P4.3). */
+  /** Its last entry names no preview, and its body's size or digest is not its resource descriptor's (P9.17, P4.3). */
   | "body-not-the-resource"
+  /** Its last entry names a preview, and its body is not exactly that preview: another body, the full version, or none (P9.17, P9.30). */
+  | "body-not-the-preview"
+  /** Its last entry names no preview, and it has a content type but no body (P9.17, P14.12). */
+  | "content-type-without-body"
   | "another-original"
+  /** P5.27: a child entry inscribed while its parent Original is anchored pins a parent version older than the parent's accepted head then. */
+  | "parent-pin-behind-parent-head"
+  /** P5.27 (PROVISIONAL): the pinned parent version can no longer be in the parent's accepted log. */
+  | "parent-pin-not-accepted"
+  /** P5.27 (PROVISIONAL): a child's anchoring inscription whose pin cannot yet be checked against the parent's sat. */
+  | "parent-anchoring-unverifiable"
   | "does-not-start-at-genesis"
   | "not-one-log"
   | "last-entry-not-anchoring"
@@ -162,6 +208,12 @@ export interface Placed {
   height: number;
   confirmations: number;
   inscriptionTime: number;
+  /**
+   * What the inscription's body is (P9.17): the preview its last entry names,
+   * the full version, or none. A preview shows the version on the sat, but is
+   * never evidence of the version's bytes (P9.30).
+   */
+  body: InscriptionBody;
 }
 
 /** The anchor a verifier reported, to retain between verifications (P9.16). */
@@ -262,13 +314,17 @@ export function anchoringIndex(entries: unknown[]): number {
 }
 
 /**
- * The reference of the DID that signs an entry (P5.14, P5.16): the editor's
- * for an editor entry, otherwise the author's, through `signerOf`.
+ * The references of the DIDs that sign an entry (P5.14, P5.16): the editor's
+ * for an editor entry, otherwise the author's, or each signer of a set
+ * Original's author entry (P5.22), through `signersOf`.
  */
-function signerRefOf(entry: unknown): AuthorRef | undefined {
+function signerRefsOf(entry: unknown): AuthorRef[] {
   const state = stateOf(entry);
-  return state.author ? signerOf(state as EntryState).ref : undefined;
+  if (!state.author) return [];
+  const refs = signersOf(state as EntryState).refs;
+  return refs.filter((r) => isJsonObject(r) && typeof r.did === "string" && typeof r.versionId === "string");
 }
+
 
 /**
  * A DID's state at an inscription (P9.15, P5.13): for did:btco, the latest
@@ -306,16 +362,69 @@ function stateAt(history: AuthorHistory, named: AuthorVersion | undefined, inscr
  *   time, so a named later version can list a removed key again (C12-98,
  *   C12-44).
  *
- * The signer is the entry's, through `signerOf`: the editor DID for an editor
+ * The signer is the entry's, through `signersOf`: the editor DID for an editor
  * entry, so these rules apply to editor DIDs as they do to the author DID
  * (P5.18), and the `author-*` reasons name the signer DID's state. An editor
  * entry is also refused when the author DID's state at the inscription is
  * deactivated (P5.18, P9.15): `author-deactivated-at-inscription-time`.
+ *
+ * A set Original's author entry has several signers, and every one of them
+ * is checked so and must pass, which keeps the threshold at the inscription
+ * (P5.23, P5.30; C12-396).
  */
 export function checkAtInscriptionTime(entry: LogEntry, inscription: SatInscription, histories: AuthorHistory[]): IgnoredReason | null {
-  const found = signerVersion(entry, histories);
+  const state = stateOf(entry);
+  const refs = signerRefsOf(entry);
+  if (refs.length === 0) return "author-version-unavailable";
+  // An editor entry is also refused once the author DID's state at the inscription is deactivated
+  // (P5.18), or, for a set Original, once fewer than its threshold of members are not (P5.23).
+  const author = state.editor && state.author ? () => authorsDeactivatedAt(state as EntryState, inscription, histories) : undefined;
+  const results = refs.map((ref) => refAtInscription(ref, inscription, histories, author));
+  return everySigner(results);
+}
+
+/**
+ * P5.23 at an inscription: every signer of the entry must pass P9.15 there. An entry with a signer
+ * that fails is refused for that signer's reason (rejected), whatever the others; otherwise one with
+ * a signer whose named version cannot be verified is unverifiable (PROVISIONAL in P5.23).
+ */
+function everySigner(results: Array<IgnoredReason | null>): IgnoredReason | null {
+  const failed = results.find((r) => r !== null && r !== "author-version-unavailable");
+  if (failed) return failed;
+  return results.some((r) => r !== null) ? "author-version-unavailable" : null;
+}
+
+/** Whether the author DID, or too many of a set Original's members, are deactivated at an inscription (P5.18, P9.15). */
+function authorsDeactivatedAt(state: EntryState, inscription: SatInscription, histories: AuthorHistory[]): IgnoredReason | null {
+  if (!Array.isArray(state.author)) {
+    const author = state.author;
+    const authorHistory = histories.find((h) => h.did === author.did);
+    if (!authorHistory) return "author-version-unavailable";
+    const authorState = stateAt(authorHistory, authorHistory.versions.find((v) => v.versionId === author.versionId), inscription);
+    if (typeof authorState === "string") return authorState;
+    return authorState.deactivated ? "author-deactivated-at-inscription-time" : null;
+  }
+  // P5.23: the set can still act while at least its threshold of members are not deactivated; for an
+  // editor entry the set is its parent's, which is also its own.
+  const set = governingSet(state);
+  let active = 0;
+  let unknown = 0;
+  for (const did of set.dids) {
+    const h = histories.find((x) => x.did === did);
+    const named = state.author.find((r) => r.did === did);
+    const at = h ? stateAt(h, named ? h.versions.find((v) => v.versionId === named.versionId) : undefined, inscription) : "author-version-unavailable";
+    if (typeof at === "string") unknown++;
+    else if (!at.deactivated) active++;
+  }
+  if (active >= set.threshold) return null;
+  return active + unknown >= set.threshold ? "author-version-unavailable" : "author-deactivated-at-inscription-time";
+}
+
+/** One signer's key at an inscription (P9.15, P5.13), as `checkAtInscriptionTime` describes. */
+function refAtInscription(ref: AuthorRef, inscription: SatInscription, histories: AuthorHistory[], authorState?: () => IgnoredReason | null): IgnoredReason | null {
+  const found = refVersion(ref, histories);
   if (typeof found === "string") return found;
-  const { ref, history, named } = found;
+  const { history, named } = found;
   if (history.method === "did:btco") {
     if (!named.position) return "author-version-unavailable";
     if (chainOrder(named.position, inscription) >= 0) return "author-version-not-yet-in-effect";
@@ -323,15 +432,8 @@ export function checkAtInscriptionTime(entry: LogEntry, inscription: SatInscript
   const state = stateAt(history, named, inscription);
   if (typeof state === "string") return state;
   if (state.deactivated) return "author-deactivated-at-inscription-time";
-  const editorEntry = stateOf(entry);
-  if (editorEntry.editor && editorEntry.author) {
-    const author = editorEntry.author;
-    const authorHistory = histories.find((h) => h.did === author.did);
-    if (!authorHistory) return "author-version-unavailable";
-    const authorState = stateAt(authorHistory, authorHistory.versions.find((v) => v.versionId === author.versionId), inscription);
-    if (typeof authorState === "string") return authorState;
-    if (authorState.deactivated) return "author-deactivated-at-inscription-time";
-  }
+  const author = authorState?.();
+  if (author) return author;
   let key: string;
   try {
     key = authorKey(named, ref);
@@ -346,23 +448,28 @@ export function checkAtInscriptionTime(entry: LogEntry, inscription: SatInscript
  * An entry before the anchoring entry has claimed ordering and is checked
  * against the version it names (P9.15); that check is the log's. But a
  * did:btco version must precede the anchoring inscription that carries the
- * entry, so one mined at or after it is not yet in effect (P5.13).
+ * entry, so one mined at or after it is not yet in effect (P5.13). Every
+ * signer of a set Original's entry is checked so (P5.22, P5.30).
  */
 export function checkBeforeAnchor(entry: LogEntry, anchoring: SatInscription, histories: AuthorHistory[]): IgnoredReason | null {
-  const found = signerVersion(entry, histories);
-  if (typeof found === "string") return found;
-  const { history, named } = found;
-  if (history.method !== "did:btco") return null;
-  if (!named.position) return "author-version-unavailable";
-  return chainOrder(named.position, anchoring) >= 0 ? "author-version-not-yet-in-effect" : null;
+  const refs = signerRefsOf(entry);
+  if (refs.length === 0) return "author-version-unavailable";
+  for (const ref of refs) {
+    const found = refVersion(ref, histories);
+    if (typeof found === "string") return found;
+    const { history, named } = found;
+    if (history.method !== "did:btco") continue;
+    if (!named.position) return "author-version-unavailable";
+    if (chainOrder(named.position, anchoring) >= 0) return "author-version-not-yet-in-effect";
+  }
+  return null;
 }
 
-function signerVersion(entry: LogEntry, histories: AuthorHistory[]): { ref: AuthorRef; history: AuthorHistory; named: AuthorVersion } | IgnoredReason {
-  const ref = signerRefOf(entry);
-  const history = ref ? histories.find((h) => h.did === ref.did) : undefined;
-  if (!ref || !history) return "author-version-unavailable";
+function refVersion(ref: AuthorRef, histories: AuthorHistory[]): { history: AuthorHistory; named: AuthorVersion } | IgnoredReason {
+  const history = histories.find((h) => h.did === ref.did);
+  if (!history) return "author-version-unavailable";
   const named = history.versions.find((v) => v.versionId === ref.versionId);
-  return named ? { ref, history, named } : "author-version-unavailable";
+  return named ? { history, named } : "author-version-unavailable";
 }
 
 /**
@@ -393,7 +500,9 @@ function btcoReadThrough(history: AuthorHistory, inscription: SatInscription): b
 function unverifiedLater(entry: LogEntry, inscription: SatInscription, histories: AuthorHistory[]): { reason: IgnoredReason; code?: string; ref?: AuthorRef } {
   if (impossibleVersion(entry, histories)) return { reason: "invalid-entry", code: "AUTHOR_VERSION_IMPOSSIBLE" };
   if (notInHistory(entry, inscription, histories)) return { reason: "invalid-entry", code: "AUTHOR_VERSION_NOT_IN_HISTORY" };
-  const ref = signerRefOf(entry);
+  // The signer named for an unverifiable entry: the first whose version is not verified here.
+  const refs = signerRefsOf(entry);
+  const ref = refs.find((r) => typeof refVersion(r, histories) === "string") ?? refs[0];
   return { reason: "later-inscription-unverifiable", ...(ref ? { ref } : {}) };
 }
 
@@ -404,7 +513,10 @@ function unverifiedLater(entry: LogEntry, inscription: SatInscription, histories
  * P7.7), or after a deactivated version the verifier holds, which is terminal (P9.15; originals-spec #51, merged).
  */
 function impossibleVersion(entry: LogEntry, histories: AuthorHistory[]): boolean {
-  const ref = signerRefOf(entry);
+  return signerRefsOf(entry).some((ref) => impossibleRefVersion(ref, histories));
+}
+
+function impossibleRefVersion(ref: AuthorRef, histories: AuthorHistory[]): boolean {
   // The method from the DID itself: the form and the limit need no history of it.
   if (!ref || !(ref.did.startsWith("did:vh:") || ref.did.startsWith("did:webvh:"))) return false;
   // `<number>-<entry hash>`, numbered from 1: anything else is no version of a did:vh or did:webvh.
@@ -425,8 +537,11 @@ function impossibleVersion(entry: LogEntry, histories: AuthorHistory[]): boolean
  * was read in full through the inscription, not among its versions.
  */
 function notInHistory(entry: LogEntry, inscription: SatInscription, histories: AuthorHistory[]): boolean {
-  const ref = signerRefOf(entry);
-  const history = ref ? histories.find((h) => h.did === ref.did) : undefined;
+  return signerRefsOf(entry).some((ref) => refNotInHistory(ref, inscription, histories));
+}
+
+function refNotInHistory(ref: AuthorRef, inscription: SatInscription, histories: AuthorHistory[]): boolean {
+  const history = histories.find((h) => h.did === ref.did);
   const newest = history?.versions[history.versions.length - 1];
   if (!ref || !history || !newest || history.versions.some((v) => v.versionId === ref.versionId)) return false;
   return history.method === "did:btco" ? btcoReadThrough(history, inscription) : versionNumberOf(ref.versionId) <= newest.versionNumber;
@@ -445,8 +560,9 @@ export interface Assembly {
   anchorPosition?: ChainPosition;
   /**
    * The resource versions on Bitcoin, by digest: the bodies of the anchor and
-   * of each inscription accepted after it, each checked against its entry's
-   * descriptor (P9.17, P9.18; originals-spec #53).
+   * of each inscription accepted after it that are the full version, each
+   * checked against its entry's descriptor (P9.17, P9.18; originals-spec
+   * #53). A preview is never one (P9.30).
    */
   bytes: Map<string, Uint8Array>;
 }
@@ -454,7 +570,8 @@ export interface Assembly {
 type Verify = (entries: unknown[], options?: { unauthorized?: ReadonlySet<number> }) => Promise<LogVerification>;
 
 /** Failures that mean the signer DID version the entry names is not verified here (P9.15). */
-const UNVERIFIED_CODES = new Set(["AUTHOR_VERSION_UNAVAILABLE", "AUTHOR_HISTORY_MISSING", "EDITOR_HISTORY_MISSING"]);
+// P5.28 (PROVISIONAL): an inscription whose scope is unchecked is unverifiable too.
+const UNVERIFIED_CODES = new Set(["AUTHOR_VERSION_UNAVAILABLE", "AUTHOR_HISTORY_MISSING", "EDITOR_HISTORY_MISSING", "SCOPE_UNCHECKED"]);
 
 const passes = (v: LogVerification, length: number) => !v.failure && v.entries.length === length;
 const CHAIN_CODES = new Set(["ENTRY_HASH_MISMATCH", "VERSION_NUMBER", "SCID_MISMATCH"]);
@@ -475,6 +592,14 @@ export interface AssembleOptions {
   previousAnchor?: RetainedAnchor;
   /** The head reported before, for `headChange` (P9.15). */
   previousHead?: string;
+  /**
+   * A further rule for an entry inscribed on the anchoring sat, judged at its
+   * inscription after the signer checks (P5.27): null when it holds, a reason
+   * it is rejected, or the evidence it waits on, which makes it unverifiable.
+   */
+  atInscription?: (entry: LogEntry, inscription: SatInscription) => IgnoredReason | { unverifiable: { did: string; versionId: string } } | null;
+  /** Called with the full-version bodies read so far, by digest, before entries after the anchor are judged (P9.17, P5.28). */
+  onBodies?: (bodies: ReadonlyMap<string, Uint8Array>) => void;
 }
 
 /**
@@ -519,6 +644,8 @@ export async function assembleFromBitcoin(
   const inChainOrder = () => ignored.sort((a, b) => chainOrder(position.get(a.inscription)!, position.get(b.inscription)!));
   for (const read of reads) for (const x of read.excluded) ignore(read.alias.did, x.inscription, x.reason);
 
+  /** What each usable inscription's body is (P9.17). */
+  const bodies = new Map<SatInscription, InscriptionBody>();
   /** The inscription's entries when it is a usable Originals inscription, else why not. */
   const usable = (read: SatRead, i: SatInscription): LogEntry[] | undefined => {
     const sat = read.alias.did;
@@ -540,14 +667,20 @@ export async function assembleFromBitcoin(
     // P14.12 (originals-spec #53): the metadata decides whether it is an Originals inscription.
     const carried = i.metadata === undefined ? undefined : readInscribedEntries(i.metadata);
     if (i.unsupported) {
-      // A delegated or encoded body is never the resource's exact bytes (P9.14, P9.17).
-      return void ignore(sat, i, carried?.kind === "not-originals" ? "not-an-originals-inscription" : "unsupported-encoding");
+      // An encoded body is never the exact bytes it must be (P9.14, P9.17); an Originals inscription
+      // never names a delegate, with or without a body (P9.17, P14.12; PROVISIONAL).
+      if (carried?.kind === "not-originals") return void ignore(sat, i, "not-an-originals-inscription");
+      return void ignore(sat, i, i.unsupported === "delegated" ? "names-a-delegate" : "unsupported-encoding");
     }
     if (!carried || carried.kind === "not-originals") return void ignore(sat, i, "not-an-originals-inscription");
     if ((i.metadata?.length ?? 0) + i.content.length > ORIGINALS_INSCRIPTION_MAX_BYTES) return void ignore(sat, i, "too-large");
     if (carried.kind === "invalid") return void ignore(sat, i, "undecodable");
-    const mismatch = bodyMismatch(i, carried.entries[carried.entries.length - 1]);
-    if (mismatch) return void ignore(sat, i, mismatch, carried.entries[carried.entries.length - 1]);
+    const body = bodyOf(i, carried.entries[carried.entries.length - 1]);
+    if (body !== "preview" && body !== "version" && body !== "none") return void ignore(sat, i, body, carried.entries[carried.entries.length - 1]);
+    bodies.set(i, body);
+    // A full version's body, checked against its descriptor, is bytes a scope check may read (P5.28).
+    const named = descriptorOf(carried.entries[carried.entries.length - 1]);
+    if (body === "version" && named) options.onBodies?.(new Map([[named.digest, i.content]]));
     return carried.entries;
   };
 
@@ -572,7 +705,10 @@ export async function assembleFromBitcoin(
       if (before) return [before];
     }
     const author = checkAtInscriptionTime(last, i, histories);
-    return author ? [author] : entries;
+    if (author) return [author];
+    const further = options.atInscription?.(last, i) ?? null;
+    if (further) return [typeof further === "string" ? further : "parent-anchoring-unverifiable"];
+    return entries;
   };
 
   const originalOf = (entries: unknown[]) => stateOf(entries[0]).id;
@@ -607,7 +743,7 @@ export async function assembleFromBitcoin(
   const chosen = mine[0];
 
   const place = (sat: string, i: SatInscription, entry: LogEntry): Placed => ({
-    sat, inscription: i.id, versionId: entry.versionId, height: i.height, confirmations: i.confirmations, inscriptionTime: i.inscriptionTime,
+    sat, inscription: i.id, versionId: entry.versionId, height: i.height, confirmations: i.confirmations, inscriptionTime: i.inscriptionTime, body: bodies.get(i) ?? "none",
   });
   const lastOf = (a: Anchoring) => a.entries[a.entries.length - 1];
   const disputed = reads.flatMap((r) => r.disputed);
@@ -616,11 +752,11 @@ export async function assembleFromBitcoin(
     return k >= 0 ? satNamedBy(copy[k]) : undefined;
   })() : undefined;
 
-  /** The inscriptions' bodies, by the digest each was checked against (P9.17, P9.18). */
+  /** The bodies that are the full version, by the digest each was checked against (P9.17, P9.18); never a preview (P9.30). */
   const bytes = new Map<string, Uint8Array>();
   const keepBody = (i: SatInscription, entry: LogEntry) => {
     const d = descriptorOf(entry);
-    if (d) bytes.set(d.digest, i.content);
+    if (d && bodies.get(i) === "version") bytes.set(d.digest, i.content);
   };
 
   if (!chosen) {
@@ -706,7 +842,7 @@ export async function assembleFromBitcoin(
       if (code !== undefined && UNVERIFIED_CODES.has(code)) {
         // Rejected, not unverifiable, when it fails a rule not depending on that version.
         const rest = await verify([...base, entry], { unauthorized: range(head.length, base.length + 1) });
-        if (!passes(rest, base.length + 1)) {
+        if (!passes(rest, base.length + 1) && !(rest.failure?.error.code !== undefined && UNVERIFIED_CODES.has(rest.failure.error.code))) {
           const c = rest.failure?.error.code;
           return { kind: "rejected", reason: c === "ENTRY_HASH_MISMATCH" ? "does-not-extend-head" : "invalid-entry", ...(c ? { code: c } : {}) };
         }
@@ -714,7 +850,11 @@ export async function assembleFromBitcoin(
       return asUnverified(entry, i, "invalid-entry", code);
     }
     const author = checkAtInscriptionTime(entry, i, histories);
-    return author ? asUnverified(entry, i, author) : { kind: "valid" };
+    if (author) return asUnverified(entry, i, author);
+    const further = options.atInscription?.(entry, i) ?? null;
+    if (further === null) return { kind: "valid" };
+    if (typeof further === "string") return { kind: "rejected", reason: further };
+    return { kind: "unverifiable", ref: { did: further.unverifiable.did, verificationMethod: "", versionId: further.unverifiable.versionId } };
   };
   const listUnverifiable = (i: SatInscription, entry: LogEntry, ref?: AuthorRef) =>
     unverifiable.push({ sat, inscription: i.id, ...(entry.versionId ? { versionId: entry.versionId } : {}), signer: ref?.did ?? "", signerVersionId: ref?.versionId ?? "" });

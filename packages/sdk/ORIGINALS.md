@@ -14,6 +14,33 @@ IDs (P5.3) refer to the Originals Protocol.
 This contract replaces the CEL 3 guide, deleted with the CEL 3 code in plan
 011 PR 5. Nothing written under CEL 3 is read, converted or migrated.
 
+## The SDK at a glance
+
+Four diagrams of the whole workflow. To start with one Original, follow the
+[README quick start](README.md#quick-start-create-edit-export-verify). The
+diagrams are drawn by `scripts/diagrams.ts`; after an API change, run
+`bun scripts/diagrams.ts`. A test fails if a diagram is out of date or names
+something the SDK no longer exports.
+
+![Where an Original lives: Local, Web and Bitcoin, and the calls for each](docs/diagrams/layers.svg)
+
+![Making one change: prepareEdit, then sign or cosign, then commit or submit](docs/diagrams/change.svg)
+
+![Who may sign a change: the author, a signer set, editors and a parent's editors, but not the owner](docs/diagrams/authority.svg)
+
+![What a check returns: each part of the report, reported separately](docs/diagrams/report.svg)
+
+Rules that surprise people:
+
+- **Verified is not current.** Until it is anchored on Bitcoin, an Original
+  is valid only as of its checkpoint (P7.10).
+- **Forks stay open off-chain.** No branch wins by timestamp. Only anchoring
+  settles a fork (P9.16).
+- **Missing bytes are not a failure.** They are reported as unavailable, but
+  bytes that don't match their digest fail (P7.3).
+- **One resource per Original.** New bytes are its next version, never a
+  second file (P4.1).
+
 ## Model
 
 - An Original is `did:vh:<SCID>`. Its asset log is a did:vh log under the
@@ -24,12 +51,15 @@ This contract replaces the CEL 3 guide, deleted with the CEL 3 code in plan
   owner decision of 1 November 2026, originals-spec #53). The resource is
   never added, removed or replaced by another: new bytes are its next
   version. Descriptive values such as a title or style belong in `metadata`.
-- The author is a DID fixed at genesis. The baseline profile lists did:vh,
-  did:webvh and did:btco. Every entry carries exactly one proof, by an
-  `assertionMethod` key of the author DID at the author DID version the entry
-  names. That key must not also be an update key of the author DID's own log.
-  Asset logs do not use witnesses (owner decision Q14). Accepted
-  cryptosuites are `eddsa-jcs-2022` and `bip340-jcs-2025`.
+- The author is a DID fixed at genesis, or a signer set: several DIDs with a
+  threshold (P5.19–P5.23, P5.30; see [Signer sets](#signer-sets-p519p523)).
+  The baseline profile lists did:vh, did:webvh and did:btco. A single-author
+  entry carries exactly one proof, by an `assertionMethod` key of the author
+  DID at the author DID version the entry names; a set Original's author
+  entry carries one such proof per signer, in signer order. That key must not
+  also be an update key of the signer DID's own log. Asset logs do not use
+  witnesses (owner decision Q14). Accepted cryptosuites are `eddsa-jcs-2022`
+  and `bip340-jcs-2025`.
 - The author can grant editors (P5.15–P5.18): each editor signs its own
   entries with its own DID, only for the content its grant allows.
 - Keys rotate in the author DID only. The asset log has no update keys.
@@ -71,7 +101,37 @@ await sdk.commit(draft, signer);                                     // retrying
 const pkg = await sdk.package(did, { checkpoint });  // ZIP evidence package, complete or partial (P7.1)
 const { report, manifest, reasons } = await sdk.load(pkg.bytes); // read-only; no key, no network (P7.3)
 await sdk.import(pkg.bytes); // "imported" | "already-current" | "kept-newer-local" | "conflict" (P7.5)
+
+// Incremental uploads: send only what the receiver lacks.
+const next = await sdk.package(did, { omitResources: { throughVersion: heldByServer } }); // partial
+await server.import(next.bytes, { original: did, requireResources: true }); // server side
 ```
+
+**Partial packages on purpose.** `package(did, { omitResources })` leaves out
+the bytes of the first `throughVersion` resource versions and of any version
+whose digest is in `digests`, unless a packaged version names the same bytes.
+Each is listed as a missing resource item and the manifest says `partial`
+(P7.4, P14.10). The result is byte-identical to reading the complete package,
+deleting those bytes and writing it again; it is just never built at full
+size. Leaving bytes out changes nothing else: the log, author binding and
+identity evidence verify as before, and the left-out versions are reported
+as unavailable content, never a failure (P7.3). On the receiving side,
+`import(zip, { requireResources: true })` accepts a partial package only when
+the store already holds every left-out version, each matching its digest,
+and refuses packaged bytes that do not match; both cover every resource
+version of the imported log, whatever checkpoint the manifest names, and are
+checked before anything is stored (`RESOURCES_NOT_HELD`, unavailable-bytes,
+with `details.missing`: `Array<{ version, digest, versionId }>`, one per
+version neither packaged nor held, in version order; `RESOURCE_DIGEST_MISMATCH`,
+invalid-evidence, also for held bytes whose size is not the signed size). An
+import whose history is already held (`already-current`, `kept-newer-local`)
+still keeps the packaged bytes the held log names, so sending the complete
+package again fills in what a partial one left out.
+`import(zip, { original })` refuses a package for any other Original
+(`IMPORT_REJECTED`). The import verifies the package itself and its
+result's `original.report` is the verified report, so a separate `load` is
+needed only by an app that must check something before anything is stored
+(that the author is the caller, say).
 
 The `originals` command verifies a package offline:
 `originals verify harbor.zip [--json] [--now <time>]`. It prints the
@@ -101,19 +161,64 @@ on; it never reports an unanchored Original as current (P7.10). The
   handle waits for every write in flight, then releases the lock, so a store
   can be handed to another process; a closed handle refuses writes
   (`STORE_CLOSED`).
+- **Resource bytes checked when stored (P4.3; owner decision, 9 November
+  2026).** A store may implement the optional `checkedResource(digest)`,
+  returning the size of bytes it hashed against `digest` when it stored them;
+  the SDK then counts that version verified without reading and hashing it
+  again, with the same report as otherwise. A store may implement it only if
+  its bytes cannot change outside it. `MemoryStore` does: it keeps private
+  copies (also of a Node `Buffer`) and hands out only copies; a subclass that
+  overrides `getResource` (or code that patches it) gets no answers unless it
+  overrides `checkedResource` too. The answer must cover exactly the bytes the
+  store's own `getResource` serves, so a wrapper serving other bytes must not
+  forward the wrapped store's `checkedResource`. `FileStore` does
+  not: a file can change with no change to its size or times (a shared
+  writable mapping), so its bytes are read and hashed, with native SHA-256,
+  on every verification.
 - **Retries (P6.4).** Committing an accepted, identical draft returns its
   existing checkpoint with status `duplicate`. Any other retry needs a new
   preparation step.
 - **Entry size (P7.7; P14.13).** An entry is at most
   `ORIGINALS_LIMITS.entryBytes` (65,536) bytes, measured as the UTF-8 byte
-  length of its stored line without the line feed (previously UTF-16 code
-  units of the re-serialized entry), measured before the line is parsed and
-  never again after. Entries parsed with `parseLog` carry their stored line's
-  size, and `verifyLog` takes the sizes (`lineBytes`) from a caller that has
-  the lines; an entry with no stored line is measured as its JCS
-  serialization (PROVISIONAL). A commit of a larger entry fails with
-  `limit-exceeded` (`COMMIT_VERIFICATION_FAILED`), and a verifier reports the
-  log `limit-exceeded` at that entry (`ENTRY_TOO_LARGE`).
+  length of its JCS form, in every format: `did.jsonl`, an inscription and
+  every carrier (originals-spec PR 64 at 940c6d4; previously the stored
+  line, and before that UTF-16 code units). How the
+  entry is written (string escapes, number forms) does not count: a line
+  longer than the limit whose JCS form is within it is accepted, and a
+  shorter line whose JCS form is over it is rejected. `verifyLog` no longer
+  takes stored sizes (`lineBytes`), and `parseLog` keeps none. The SDK
+  refuses to sign a larger entry (P14.13): one over the limit even with the
+  shortest proof a 64-byte signature encodes to fails with `limit-exceeded`
+  (`ENTRY_TOO_LARGE`) before the signer is asked; one that only its actual
+  proof takes over fails after signing (`COMMIT_VERIFICATION_FAILED`,
+  `limit-exceeded`) and is never committed. A verifier reports the log
+  `limit-exceeded` at that entry (`ENTRY_TOO_LARGE`).
+- **Carried files (P7.11-P7.16, P14.14-P14.17; PROVISIONAL,
+  originals-spec PR 64 at 940c6d4).** `readCarried` reports an `overall`
+  result for the file: `failed` with an explicit reason whenever the file is
+  not a carried version (`file-digest-mismatch`,
+  `carrier-not-for-media-type`, `json-member-not-last`,
+  `json-member-repeated`, ...), even when the log's proofs verify, which stay
+  detail (P7.12). Every carrier is tried; `hint` (a file name or declared
+  type) only orders them (P14.14). A root object with two `originalLog`
+  members is `rejected` and neither is read; a member that is not last is
+  verified as a log but never as a version (P14.17). A carried log with no
+  anchoring entry is a `historical-checkpoint`: valid as of it, with no
+  statement about anchoring since, and an anchored Original's pre-anchor
+  checkpoint may be carried without anchor evidence (P7.14, P7.15).
+  An opt-in to resolve applies to a single read: there is no standing or
+  default opt-in, and each read that may resolve passes its own
+  `resolveSigners: true` (P7.13; owner decision, 13 November 2026).
+  Importing never counts as one: an Original first stored by
+  `importCarried` is marked (`OriginalsStore.putCarriedImport`, optional;
+  `MemoryStore` and `FileStore` keep it), and later reads of it ask a
+  function `authors` source or `identityFetch` only with
+  `get(did, { resolveSigners: true })`. The writer places a text block only where the version's own
+  parser reads it as a comment, and refuses (`CARRIER_CANNOT_ADD`, with
+  `details.reason`) otherwise, including `no-parser` for a syntax it has no
+  parser for (P14.16); the per-type refusals are the spec's examples. After
+  anchoring, `carry` writes a checkpoint from the anchoring entry on only
+  once Bitcoin accepted it on the anchoring sat (P7.15, P9.12).
 - **One resource (P4.1, P4.4, P14.4–P14.6; originals-spec #53).** `create`
   takes `resource: { mediaType, bytes }`, its version 1. `edit` takes
   `resource: { bytes, mediaType?, expectedDigest? }`, the next version:
@@ -169,13 +274,24 @@ on; it never reports an unanchored Original as current (P7.10). The
 
 ## Verification report — phase 1, extended in later phases
 
+**Inputs are not changed during a call (owner decision, 10 November
+2026).** Resource bytes are hashed with native SHA-256, which is
+asynchronous. Do not change the options, inputs or buffers you hand to an SDK
+call or to `verifyOriginal` (or that a store or `bytes` callback returns) until
+the call settles: a change made meanwhile may or may not be seen. Whatever the
+SDK archives, keeps or returns is exactly the bytes it hashed, including
+Uint8Arrays from another realm (an iframe, a `vm` context). Byte arrays are
+read through their internal contents: own properties that shadow the typed
+array's (`length`, `byteLength`, `buffer`, `slice`, ...) are never consulted,
+so the bytes hashed, sized and kept are always the same bytes.
+
 `load`, `verify` and `resolve` return a report that keeps its parts separate:
 
 | Part | Values |
 |---|---|
 | `history` | valid · invalid (with the first failing entry) · limit-exceeded |
 | `authorBinding` | valid · failed (per entry) |
-| `identityEvidence` | complete · incomplete, with the latest author DID versionId used, whether it is deactivated (P6.5), and its freshness: established (the log was obtained at the DID's location and its own witnesses approve its latest version) · not-established · stale against the retained versionId (P7.8), with `obtained`: where (`location`, the URL it was retrieved from, or null), when (`obtainedAt`), from what `source`, as of which `latestVersionId`, and whether that version is `witnessed`. `editors` lists the same for each editor DID relied on (P7.8, P5.18); `status` is incomplete when any signer's evidence is |
+| `identityEvidence` | complete · incomplete, with the latest author DID versionId used, whether it is deactivated (P6.5), and its freshness: established (the log was obtained at the DID's location and its own witnesses approve its latest version) · not-established · stale against the retained versionId (P7.8), with `obtained`: where (`location`, the URL it was retrieved from, or null), when (`obtainedAt`), from what `source`, as of which `latestVersionId`, and whether that version is `witnessed`. `editors` lists the same for each editor DID relied on (P7.8, P5.18), and `authors` for each author DID that signed: the one author, or each member of a set Original, whose single-author fields above are then null (P5.19); `status` is incomplete when any signer's evidence is |
 | `assetFreshness` | not-established · stale against the retained versionId · anchored (the sat's log, as of the read's tip, P9.13), with every compared copy of the asset log (P7.6) |
 | `resources` | available · partial (the resource version and checkpoint missing) · digest failure, over every version of the Original's one resource. Content availability is reported here and nowhere else: missing bytes, current or historical, leave the log verified and are never a verification failure (P7.3, P7.4, P9.18); bytes that are supplied, or read from an accepted inscription's body, are always checked, and a mismatch fails |
 | `ordering` | claimed · anchored (P7.6). Asset logs have no witnesses (Q14), so an unanchored Original's ordering is claimed only |
@@ -183,7 +299,8 @@ on; it never reports an unanchored Original as current (P7.10). The
 | `anchors` | every anchoring entry (phase 4) |
 | `ownership` | none · provisional, with confirmation depth and index agreement (P9.11, P9.16): no index lists every sat, so ownership is never more than provisional |
 | `validAsOf` | for a valid result, anchored or not, `{ checkpoint, signers: [{ did, role, versionId, obtainedAt, source, location }] }`: the checkpoint the result is valid as of, and for the author and each editor that signed through it, the latest DID versionId relied on and when and where that history was obtained (P7.8, P7.10). Null when the checkpoint does not verify (failed or limit-exceeded history, failed binding, incomplete identity evidence, a failed digest) or the Original is forked. A stale prefix is still valid as of its own checkpoint |
-| `historicallyAuthorizedOnly` | each entry through the checkpoint whose key the latest verified state of its signer's DID no longer lists (`key-not-in-latest-signer-document`), whose editor DID is deactivated (`signer-did-deactivated`), or any entry once the author DID is deactivated (`author-did-deactivated`) (P7.9, P6.5, P5.18). It does not invalidate the checkpoint; any result including such an entry lists it |
+| `historicallyAuthorizedOnly` | each entry through the checkpoint whose key the latest verified state of its signer's DID no longer lists (`key-not-in-latest-signer-document`), whose editor DID is deactivated (`signer-did-deactivated`), or any entry once the author DID is deactivated (`author-did-deactivated`) (P7.9, P6.5, P5.18). For a set Original's author entry, when fewer than the parent's threshold of its signers are still current, with `threshold` and the `signers` that are not (P5.23). It does not invalidate the checkpoint; any result including such an entry lists it |
+| `signedBy` | each verified entry through the checkpoint with its `role` and signer `dids`, in proof order: the author, the editor, or each signer of a set Original (P5.19) |
 | `current` | never true for an Original that is not anchored, however fresh the evidence (P7.10): off Bitcoin nothing shows that a newer entry or another branch does not exist. Only an anchored Original's state from its sat can be current |
 | `reasons`, `retain` | why the result is not current (`not-anchored` for every unanchored Original, then anything else that applies); the highest versionIds to keep for the Original and each author DID, never lower than those supplied |
 
@@ -232,6 +349,20 @@ review). The writer's sort, date, UTF-8 flag and mode rules bind it only; the
 reader ignores them otherwise. It never replaces a
 newer local history with an older prefix (P7.5). Loading a package never
 confers signing authority (P8.4).
+
+A package is one more copy of the log, not read from the anchor (P7.1,
+P7.14). `load` of an anchored Original's package without `bitcoin` evidence
+reports `bitcoin-evidence-missing` and verifies at most the entries before
+the first anchoring entry; the anchoring entry and every later one are listed
+in `LoadedEvidence.notCheckedAgainstAnchor`, not checked against the anchor
+(C12-297). With `bitcoin` the state is the anchor's, and the package is
+never preferred to it: a package checkpoint the anchor does not hold is
+`checkpoint-not-found`. The Bitcoin writer's own check of its committed log
+before inscribing is P9.18's local copy, verified whole and never current;
+it is not a report given to anyone. `import` stores a package's log whole
+(P7.5) after checking it the same way, never current without the anchor. `get` without Bitcoin evidence still
+reports a stored anchored log whole, unverified and never current (C12-333
+stays partial).
 
 The SDK and resolvers do not encrypt. Plaintext metadata and base64 are not
 confidentiality (P8.2).
@@ -372,6 +503,211 @@ await sdk.edit(did, { parent, resource: { bytes }, editor: bobRef, signer: bobSi
   supplies the grants, the `editor` reference, the editor key rules and the
   grant's scope. No signer is required to use did:btco.
 
+## Signer sets (P5.19–P5.23)
+
+An Original can be governed by a set of DIDs with a threshold instead of one
+author (owner decision of 19 November 2026, reversing S8). It is part of
+`originals:1.0` itself: a single-author Original is unchanged, byte for byte,
+and a set of one behaves like one author (originals-spec #66, P5.19–P5.23,
+P5.30, D8). The member names stay PROVISIONAL (P14.5, D4).
+
+```ts
+// Genesis: every member signs (P5.19).
+const created = await sdk.create({
+  name, resource,
+  authors: { threshold: 2, members: [aliceRef, bobRef, carolRef] }, // AuthorRefs; sorted by DID for you
+  signers: [aliceSigner, bobSigner, carolSigner],                     // any order
+});
+// An author entry: at least the parent's threshold of the parent's members (P5.20).
+await sdk.edit(did, { parent, name: "Renamed", author: [aliceRef, carolRef], signers: [aliceSigner, carolSigner] });
+// Change the set: every added member also signs. A set may shrink to one member, never go away.
+await sdk.edit(did, { parent, authors: { threshold: 2, dids }, author: [aliceRef, bobRef, daveRef], signers: [...] });
+// Convert a single-author Original: the set contains the author; the author and every new member sign (P5.21).
+await sdk.edit(did, { parent, authors: { threshold: 1, dids: [aliceDid, bobDid] }, author: [aliceRef, bobRef], signers: [...] });
+
+// Signers who are not all present: prepare, cosign one at a time, then commit.
+let draft = await sdk.prepareEdit(did, { parent, name: "Renamed", author: [aliceRef, carolRef] });
+draft = await sdk.cosign(draft, carolSigner); // later, elsewhere: each is shown the entry as itself
+draft = await sdk.cosign(draft, aliceSigner);
+await sdk.commitDraft(draft);                 // or sdk.finalizeDraft(draft) for a shared host's submit
+```
+
+- State: the asset's `authors` is `{threshold, dids}`: DIDs sorted by code
+  unit order, unique by identity, each of a listed method (P5.8), at most 32
+  (`ORIGINALS_LIMITS.authors`), and `1 ≤ threshold ≤ n` (`STATE_AUTHORS`,
+  `STATE_TOO_MANY_AUTHORS`). An entry's `author` is an array of signer
+  references `{did, verificationMethod, versionId}`, sorted by `did` and
+  unique, exactly when its asset has `authors` (`STATE_AUTHOR`).
+- Who signs is judged from the state before any signer evidence is looked
+  up, so a signer outside the set is rejected, never reported as missing
+  evidence: `SIGNER_NOT_MEMBER`, `AUTHORS_THRESHOLD_NOT_MET` (only the
+  parent's members count toward the parent's threshold) and
+  `AUTHORS_MEMBER_NOT_SIGNED` (a genesis or added member that did not sign),
+  all `unauthorized-key`. Genesis, deactivation, publication and the
+  anchoring entry are author entries, so a threshold signs them; paying for
+  or holding the sat gives no authority (P9.10–P9.12).
+- Proofs: VH-Log's `proof` array, one per signer reference, in the same order
+  (`PROOF_COUNT`), each `verificationMethod` byte-identical to its reference
+  (`AUTHOR_VM_MISMATCH`). P5.3 and P5.11 apply to each signer against its own
+  DID, and P5.8's versionId order holds per identity. In `@originals/vh`,
+  builders take `sign: EntrySigner[]`, and `cosignEntry` / `finalizeEntry`
+  collect proofs in any order and sort them by DID.
+- Only an author entry changes `authors`, and it is never removed. An editor
+  is never a member at the same entry (`STATE_EDITORS`); an editor entry
+  carries its parent's `author` array unchanged and one proof by its editor.
+- Currency (P5.23): an unanchored set entry is historically authorized only
+  when fewer than the parent's threshold of the parent's members that signed
+  it still meet P7.9 (`historicallyAuthorizedOnly[].threshold` and
+  `.signers` say which no longer do and why). Genesis is judged against its
+  own threshold. A set whose non-deactivated members fall below the
+  threshold of the parent entry's set is treated like a deactivated author
+  (`author-did-deactivated`, P5.23).
+- Bitcoin (P5.23, P9.15): an inscribed set entry is checked per signer at
+  its inscription, and every signer must pass there. One that fails refuses
+  the entry for its reason (for example
+  `author-key-not-valid-at-inscription-time`), even when the others meet the
+  threshold; otherwise a signer whose named version is not verified here
+  makes it `author-version-unavailable` (unverifiable; PROVISIONAL in P5.23).
+- Reports: `signedBy` lists the signer DIDs of each entry through the
+  checkpoint; `identityEvidence.authors` gives each author DID that signed
+  (one for a single-author Original). For a set Original the single-author
+  fields of `identityEvidence` (`author`, `latestVersionId`, ...) are null and
+  `status` is incomplete when any member's evidence is. `validAsOf.signers`
+  lists every member that signed. The derived DID document's `controller` is
+  the member array at that version (P14.9).
+- Evidence packages carry the DID history of every member that signed an
+  entry (P7.1); one missing is a `{ kind: "identity", role: "author" }` item
+  and incomplete identity evidence, never a pass.
+- Each signer's `SigningRequest.summary` names it as `signer` and lists
+  `signers` and `authors` (with `authorsChanged`); `describeEntry` shows
+  `Signers:` and `Signer set:` lines. A single-author summary is unchanged.
+- Shared hosts check every signer of a set entry, and a caller whose landing
+  DID is a member may save.
+
+## Parent Originals (P5.24–P5.27)
+
+A child Original names a parent Original and pins a version of the parent's
+log (originals-spec #66, owner decision of 19 November 2026). An editor of
+the child may rely on a grant in the parent's `editors` at the version the
+entry pins, an *inherited grant*. That is all a parent gives: its author,
+signer set, editors and sat holder have no authority over the child, which
+keeps its own author or signer set (P5.24). The member names stay
+PROVISIONAL (P14.5, D4).
+
+```ts
+// A branch of a repository, pinning the repository version that grants Dana.
+const branch = await sdk.create({ name, resource, author: bobRef, signer: bobSigner, parent: { did: repo, versionId: pin } });
+// Dana edits it with the grant she holds in the repository. Nothing in the branch names her.
+await sdk.edit(branch.original.did, { parent, resource: { bytes }, editor: danaRef, signer: danaSigner });
+// The pin advances by default to the newest repository version this store holds; `pin` names one.
+await sdk.edit(did, { parent, name: "Renamed", author: bobRef, signer: bobSigner });          // advances
+await sdk.edit(did, { parent, name: "Renamed", pin, author: bobRef, signer: bobSigner });     // exactly this pin
+```
+
+- State: `asset.parent` is `{did, versionId}`, set only at genesis. No entry
+  removes it or changes `parent.did`, and a child never names itself
+  (`STATE_PARENT`). The pin never goes backwards or to another branch of the
+  parent's log (`PARENT_PIN_BACKWARDS`, `PARENT_PIN_OTHER_BRANCH`). Author and
+  editor entries both may advance it, and an editor needs no grant to do so
+  (P5.16).
+- Inherited grants: one grant, direct or inherited, must allow the whole
+  change. A direct grant that allows it is the one reported. Only the
+  parent's own `editors` are inherited, never what the parent inherits
+  itself. A grant naming the child's author, a member of its set, the child
+  itself or its anchoring sat authorizes nothing. A pin at the parent's
+  deactivation grants nothing (`PARENT_DEACTIVATED_AT_PIN`).
+- Evidence (P5.25): `verifyOriginal({ parents: [{ did, log, copies?, bitcoin? }] })`
+  takes each parent's log (and its own parent's), with their signers'
+  histories in `authors`. Without them the child is incomplete, never a pass:
+  `PARENT_EVIDENCE_MISSING`, or `PARENT_VERSION_MISSING` when the held log
+  lacks the pinned version. Against an anchored parent, a pin outside its
+  accepted history is rejected (`PARENT_PIN_NOT_ACCEPTED`). Nesting is
+  limited to 8 parents (`ORIGINALS_LIMITS.parents`, P14.13).
+- Revocation (P5.26): an entry that only an inherited grant authorizes is
+  historically authorized only once the parent's latest verified state no
+  longer grants the change (`inherited-grant-revoked`), is deactivated
+  (`parent-deactivated`) or is forked (`parent-forked`). It stays valid.
+- Bitcoin (P5.27): a child entry inscribed while the parent is anchored must
+  pin at least the parent's accepted head at that inscription. An older pin
+  is ignored as `parent-pin-behind-parent-head`. While the parent's sat cannot
+  be read, the entry is unverifiable.
+- Reports: `grants` lists, for each editor entry, `source` (`direct` or
+  `inherited`) and, for an inherited grant, the parent version it relied on.
+  `parentAuthority` gives the parent's DID, the evidence `status`, the
+  prefix's `pins`, whether the parent is anchored or forked, its latest
+  version, and whether P5.27 was `checked`.
+- Packages (P7.1, P14.10): `package` adds
+  `parents/<sha256(did) hex>/did.jsonl`, the parent's log through the highest
+  pin (and its own parent's in turn), with the parents' signers under
+  `signers/`. A package without it is partial, with a
+  `{ kind: "parent", did, versionId }` missing item. `load` and `import` use
+  it, and `import` keeps a parent log this store does not hold. The SDK
+  verifies a child against the parents it holds.
+- Shared hosts (P5.25, P7.1): `submit` sends a child's parent logs through
+  the highest pin, nearest first, as `Submission.parents`, and the parents'
+  signers' histories in `identities`, the same evidence a package carries.
+  The host verifies the entry with them and refuses it as incomplete without
+  them (`PARENT_EVIDENCE_MISSING`, `PARENT_VERSION_MISSING`); an entry
+  relying on an inherited grant that the parent log the host holds has since
+  revoked is refused as historically authorized only (P5.26). `retrieveHosted`
+  and `loadPublished` read a hosted child's `parents/` files. See
+  [Shared-host saves](#shared-host-saves-implemented-p64-p67-p68).
+
+## Scoped grants (P5.28, P5.29)
+
+A grant's optional `scope` narrows what `resource: true` allows
+(originals-spec #66; P14.23 gives the syntax). It never comes with
+`resource: false` and never affects `name` or `metadata`. The member names
+stay PROVISIONAL (P14.5, D4).
+
+```ts
+// Dana may change only the documentation of this code tree.
+editors: [{ did: dana, name: false, metadata: false, resource: true, scope: { type: "paths", paths: ["docs/**"] } }]
+// Erin may add and edit items of a list, never remove one.
+editors: [{ did: erin, name: false, metadata: false, resource: true, scope: { type: "items", ops: ["add", "edit"] } }]
+```
+
+- `paths`: every path a change touches (added, removed, or with a new
+  digest of its content and mode, so a rename touches both paths) must match
+  a pattern. Patterns: 1 to 64, sorted and unique; `*` matches within a
+  segment, `**` matches whole segments, and a final `/**` matches one or more
+  (`docs/**` matches `docs/a`, not `docs`).
+- `items`: every add, edit or remove in the item view must be listed.
+- Views (`@originals/vh/originals`): a media type's path or item view is a
+  `MediaTypeView`, `view(bytes, objects)` → path or item id → digest. A view
+  that needs objects the version references reads them through `objects`
+  and reports any not held as missing. `DEFAULT_SCOPE_VIEWS` holds the code
+  tree's path view (`application/vnd.originals.code-tree+json`, which reads
+  only changed subtrees) and a reference item view
+  (`application/vnd.originals.items+json`, `{items: {<id>: value}}`;
+  PROVISIONAL). Pass `scopeViews` to `verifyOriginal` to add your media types.
+- Unchecked: an unknown scope type, a media type with no view here (both
+  versions need one), or missing bytes is `SCOPE_UNCHECKED`
+  (`incomplete-evidence`). It is never a pass and never a rejection. After
+  the anchor such an inscription is unverifiable. A change outside the
+  scope is `SCOPE_OUTSIDE` (`outside-grant`), naming the paths or items. An
+  entry that keeps the resource's digest is not checked.
+- Reports: `grants[].scope` gives the type, and `checked` or `not-required`.
+  `scopeObjects` lists the objects the checks read and those they lacked.
+- Before signing: `edit`, `prepareEdit`, `sign`, `cosign` and
+  `finalizeDraft` check an editor entry that changes the resource against
+  the scope of the grant the verifier would rely on (a direct grant allowing
+  the change first, then the one inherited at the pin), reading objects from
+  the draft and the store. A change outside is refused as `SCOPE_OUTSIDE`
+  (`outside-grant`, `details.outside` names the paths or operations, and
+  `details.source` the grant), and no signer is asked. A scope the SDK cannot
+  check (bytes not held, an unknown type, a media type with no view) is
+  refused as `SCOPE_UNCHECKED` (`incomplete-evidence`, `details.reason`,
+  `details.missing`) unless the edit passes `uncheckedScope: "allow"`. Then
+  `sign` returns a candidate with `scope: { status: "unchecked", ... }` whose
+  `line` is for a verifier that holds what the check needs; this SDK cannot
+  verify it, so `commit`, `commitDraft` and `submit` refuse it
+  (`SCOPE_UNCHECKED`).
+- SDK: verification reads the objects from the store (put a tree's subtrees
+  with `store.putResource`). `package` carries them under `resources/`, or
+  lists `{ kind: "object", digest }` missing items. One grant, direct or
+  inherited, must allow the whole change within its own scope.
+
 ## Custody roles: devices and agents under one author
 
 Key custody is outside the protocol (originals-spec #46), but a consumer
@@ -459,6 +795,53 @@ removal, which is historically authorized only once the key is removed
 authors who need protection should anchor early; and a host can show an old
 prefix to a first-time reader (retained versionIds protect repeat readers).
 Bitcoin anchoring gives proven ordering, a single history and an owner.
+
+## Identities in a browser app (`@originals/sdk/did`; implemented)
+
+`@originals/sdk/did` creates and updates did:webvh DIDs with no Node
+built-ins: a Vite app that imports only it, `@originals/sdk/originals` and
+`@originals/vh/*` builds with **no shims** (no `fs`, `crypto`, `zlib` or
+`Buffer` aliases, no manual `sdk-core` chunk) and runs; CI builds and runs
+one in Chromium (`bun run verify:browser-bundle`). Importing anything from
+the root `@originals/sdk` pulls in the DID managers' log storage, the logger
+and the storage adapters, which is what needed the shims.
+
+It has `createDIDOriginal`, `updateDIDOriginal`, `prepareDIDDataForSigning`
+and `verifyDIDSignature`, and the identity shape originals.build mints:
+
+```ts
+import { ensureWebvhIdentity, createWebvhAlias, localWebvhSigner, userPathSegment, aliasPathSegment } from "@originals/sdk/did";
+
+const identity = await ensureWebvhIdentity({
+  domain, paths: [userPathSegment(subject)],     // did:webvh:<scid>:<domain>:user-<sub16>
+  identitySigner,                                // #key-0: update key and authentication
+  authorshipKey,                                 // #key-1: assertionMethod, signs entries (never the update key, P5.11)
+  load: () => api.getIdentityLog(),              // the hosted log, or null
+  save: (log) => api.putIdentityLogIfAbsent(log), // create-if-absent; returns the stored log if one was already there
+});
+const sdk = OriginalsSDK.create({ store, authors: [identity.evidence] });
+// identity.ref names #key-1 at the latest version, for every entry the authorship key signs.
+
+const alias = await createWebvhAlias({ domain, paths: [userPathSegment(subject), aliasPathSegment(did)], signer: identitySigner, original: did });
+```
+
+`identity.did` is the DID at genesis, the identity an Original's author
+reference names (P5.8). After a did:webvh move, `identityFromLog` keeps that
+DID and points `ref.verificationMethod` at the new location (P5.14); taking
+the DID from the log's last line, as the apps did, breaks after a move.
+Make `save` create-if-absent and return the log already stored when it
+loses: two tabs signing in at once both mint, and only the store can pick
+one. `ensureWebvhIdentity` then returns the stored identity to both. A
+loaded or stored log must be the identity asked for (hosted at `domain`
+under `paths`, the identity key among its update keys, the authorship key as
+`#key-1`), or it is refused as `IDENTITY_MISMATCH`; after a move, pass the
+domain it is hosted at now.
+`userPathSegment` keeps originals.build's `user-<first 16 characters>`
+segment, so it needs subjects unique in their first 16 characters (a random
+id, not `auth0|...`); otherwise two accounts share one hosted log.
+`localWebvhSigner(secretKey)` is a `WebvhSigner` over a raw key, for
+development and servers; a custody service (Turnkey) implements the same
+interface.
 
 ## Hosted publication — phase 3 (implemented)
 
@@ -619,7 +1002,7 @@ within the `loadPublished` bounds, for a host's `accepted`.
 
 The landing host (`packages/host/src/shared-saves.ts`, PROVISIONAL wire
 format) takes `POST /api/originals/submit/<domain>/<user-slug>/o-<name>` with
-`{ original, entry, resources: { digest: base64 }, identities }` and answers
+`{ original, entry, resources: { digest: base64 }, identities, parents? }` and answers
 `200 { status: "accepted" | "already-accepted", checkpoint, head }` or
 `409 { status: "stale-parent", head }`; anything else is an error. It checks
 byte-identical retries first, then that the entry chains to its head, then
@@ -628,15 +1011,33 @@ key at the named version verifies the proof), then that it verifies under the
 profile against the head, using the submitted signer DID log where it extends
 the one it holds, and that the new entry is not historically authorized only
 (`422 { error: "entry_historically_authorized_only", reason }`: no removed
-key, no deactivated editor DID, no deactivated author DID; P7.9, P6.5,
-P5.18). It never asks that the head be current, which no unanchored Original
+key, no deactivated editor DID, no deactivated author DID, no inherited
+grant the parent has since revoked; P7.9, P6.5, P5.18, P5.26). For a child
+Original (P5.24, P5.25) `parents` is `[{ did, log }]`, each parent's log
+through the highest pin, nearest first, with the parents' signers in
+`identities`. The host verifies with the parent log it holds under
+`originals/parents/<sha256(did) hex>/did.jsonl`, or a submitted one that
+extends it line by line, which it then stores; a submitted log that the held
+one extends leaves the held one in use, and one that diverges from it is
+refused (`422 parent_evidence_conflict`), never chosen silently. A parent
+the child does not name is refused (`422 parent_not_named`). With no parent
+log through the pin, the entry is incomplete and refused
+(`422 entry_invalid` with `failure.code` `PARENT_EVIDENCE_MISSING` or
+`PARENT_VERSION_MISSING`). An editor holding only an inherited grant may
+call when the parent log the host holds names it (PROVISIONAL: a grant only
+in a parent version the host does not yet hold needs the namespace owner to
+relay the first save that pins it). A hosted parent log only grows: an
+owner's upload must keep every stored line (`409 parent_log_not_extending`). It never asks that the head be current, which no unanchored Original
 is (P7.10). It writes new bytes and DID logs, then the asset log (the commit
 point: the save is accepted from then on), then the manifest, which the next
 request repairs if its write failed, and stores the exact submitted line.
 Resource bytes are served only once the accepted log lists them, with the
-media type it declares. The body is read with a byte counter, and identities,
-their size, resources and queued submissions per Original are bounded
-(PROVISIONAL). Submissions for one Original run one at a time in-process and
+media type it declares. The body is read with a byte counter, and identities
+(128), their size (2 MiB each), resources (one), parents (8, the nesting
+limit, 8 MiB each) and queued submissions per Original are bounded
+(PROVISIONAL, `SUBMISSION_LIMITS`). Objects a scope check needs (P5.28) are
+not part of a submission yet: an editor entry whose scope check needs a code
+tree's subtrees the host does not hold is refused as unchecked. Submissions for one Original run one at a time in-process and
 the head comparison and log replace are one synchronous step, which assumes
 one server process per data directory (the landing's instance lock enforces
 it); several instances would need a shared compare-and-swap on the head. The
@@ -659,6 +1060,56 @@ Once hosted, an asset log changes only through the submit route: an upload
 never roll it back or advance it unverified; a signer's DID log and witness
 file only grow.
 
+### Two copies of history: the host and the app's own server
+
+An app that saves a published Original through a shared host and also keeps
+its own copy (a server-side store of evidence packages, say) has two places
+that must agree, and a save reaches them in two steps:
+
+1. `submit` succeeds: the host has accepted the entry and the SDK has
+   committed it locally (P6.7).
+2. The app uploads the new package to its own server.
+
+If step 2 fails (offline, a 5xx, the tab closes), the host is now **ahead**
+of the app's server. The next device to open the Original from the app's
+server prepares an edit against an old parent, and the host refuses it as
+`stale-parent`. Nothing is lost, but every later save fails until the copies
+agree again. The fix is to `sync` with the host when opening a published
+Original, and to re-upload when the host was ahead:
+
+```ts
+import { didWebvhFilesUrl } from "@originals/vh/webvh";
+
+const opened = await sdk.import(await myServer.evidence(did));  // the app server's copy
+const alias = webvhAlias((await sdk.get(did)).state.aliases);
+if (alias) {
+  // hosts: the host the app publishes to, which it vouches for (PROVISIONAL, P8.5).
+  const read = hostedFetch({ hosts: [new URL(didWebvhFilesUrl(alias)).host] });
+  const synced = await sdk.sync(did, httpSharedHost({ sdk, aliasDid: alias, read }));
+  if (synced.status === "imported") await myServer.save((await sdk.package(did)).bytes); // repair it
+}
+```
+
+`sync` verifies the host's log before using any of it; a host whose history
+diverges from local history is kept as a branch and reported as a fork, never
+adopted silently (P6.6, P6.8). Keeping a durable "unsynced" mark for a save
+whose step 2 failed, and retrying it on the next save, closes the gap sooner.
+
+## Web app helpers (implemented; browser-safe)
+
+Code every web app on the SDK used to copy, now exported from
+`@originals/sdk/originals`. None of it changes what verifies.
+
+| Helper | What it does |
+|---|---|
+| `hostedFetch({ origin?, hosts?, fetch?, cache? })` | A `HostedFetch` over the platform's `fetch`, for browsers. Without `origin` it reads only from `hosts`, the hosts the caller vouches for (`FETCH_HOST_NOT_ALLOWED` otherwise). PROVISIONAL (P8.5): P8.5 refuses names that resolve to private addresses and a browser cannot check that, so listing a host is the caller vouching for it; the spec grants no such exception yet. Hosts nobody vouches for are read on a server with `safeFetch`. `origin` drops the URL's host, so it stands for one fixed upstream host (a dev proxy, the app's own server), not a general proxy. It refuses as `safeFetch` does, each refusal `unavailable-bytes`: `FETCH_URL`, `FETCH_SCHEME` (not https unless `origin`), `FETCH_PRIVATE_ADDRESS` (without `origin`, an IP-literal host that is not public, in any form the URL parser normalises such as `2130706433`, or `localhost`; checked with no DNS, P8.5), `FETCH_IP_LITERAL` (without `origin`, a public IP-literal host, which P8.5 refuses too), `FETCH_REDIRECT` (never followed, P8.5), `FETCH_STATUS` (`details.status`), `FETCH_TOO_LARGE`, `FETCH_TIMEOUT` (`timeoutMs`, headers and body), `FETCH_ABORTED` (the caller's `signal`, headers or body), `FETCH_FAILED`; each after the request carries `details.bytesRead`, and a refused body is cancelled, even one an injected `fetch` delivers after the refusal. No credentials, no HTTP cache. `origin` (local development) is the caller's own configuration and trusted as given; only the URL's path and query are set on it, so a path beginning `//` never names another host. A browser cannot vet what a name resolves to, so a server retrieving for others uses `safeFetch`. |
+| `httpSharedHost({ sdk, aliasDid, read, send?, submitBase? })` | A `SharedHost` for an `@originals/host` instance: posts to `POST /api/originals/submit/<site key>` (or the app's own `send`) and reads the accepted log back through the alias (`retrieveHosted`). |
+| `encodeSubmission`, `readHostAnswer`, `SubmitRefusedError` | The submit route's wire format (PROVISIONAL): base64 resources, identity logs as text. An answer other than 200 accepted/already-accepted or 409 stale-parent is a `SubmitRefusedError` (`SUBMIT_REFUSED`, with `status` and `body`, for example a 507 `store_full`). |
+| `siteKeyOf(aliasDid)` | `<domain>/<path>`: the alias's `#files` base without its scheme, which names the submit route and the hosted keys. |
+| `aliasSegment(original)`, `webvhAlias(aliases)` | The `o-<16 chars of the SCID>` segment originals.build names an alias with (a convention, not a rule), and the did:webvh alias a state lists. |
+| `uploadOrder(path)`, `publicationUploads(sdk, did, alias)` | `hostedFiles` in the order to upload them (alias log, asset log, the rest, resources last, since the host labels resources from the asset log, P9.7), each with its host key. |
+| `blockingReasons(reasons)`, `INFORMATIONAL_REASONS` | Every reason but `not-anchored`, which every unanchored result carries (P7.10): a valid unanchored Original has no blocking reason and is shown with `validAsOf`. |
+
 ## Bitcoin anchoring and ownership — phase 4 (implemented in the SDK; the landing's path, PR 10b, is behind `bitcoinAnchoring`, off)
 
 The representation is [plan 012](../../plans/012-bitcoin-representation.md)
@@ -666,13 +1117,17 @@ The representation is [plan 012](../../plans/012-bitcoin-representation.md)
 layer, once, terminally, to one sat (P9.10):
 
 ```ts
-await sdk.anchor(did, { parent, author, signer, sat: "did:btco:reg:5000000000" }); // the anchoring entry
+const anchored = await sdk.anchor(did, { parent, author, signer, sat: "did:btco:reg:5000000000" }); // the anchoring entry
+anchored.preview; // the preview it names, or why none: show `message` to the author (P9.30; see "Bitcoin previews")
 // (refused with ANCHORING_LOG_TOO_LARGE, nothing committed, if the log through it, as CBOR metadata, and the
-// current version together would exceed 350,000 bytes)
+// body it sets, its preview or the full version when `body: "full"`, together would exceed 350,000 bytes)
 // Publish the next committed entry on the anchoring sat (`@originals/sdk/originals/bitcoin`, kept out
 // of the browser-first entry). The first funding UTXO must hold the sat at offset 0. Until Bitcoin shows
 // the anchor, the inscription's metadata is the whole stored log from genesis through the anchoring entry; then
-// one entry, the one after Bitcoin's head. Its body is the resource version the last entry names.
+// one entry, the one after Bitcoin's head. Its body is the preview the last entry names; with none named, no
+// body at all, or the full version with `body: "full"` (P9.17, P9.30). An entry committed with `body: "full"`
+// keeps that choice (`sdk.chosenBody`, kept by the store): it is inscribed in full by default, and another
+// body is refused (BODY_CHOICE_CONFLICT; a pair without it is not sent, PAIR_BODY_MISMATCH).
 // `versionId` names the entry explicitly; it is refused unless it is next (HEAD_NOT_NEXT). Every read names the index serving it (`index`, P9.11); `indexes` adds independent
 // ones, whose reads are compared (P9.10 SHOULD: an index you run, or two independent ones):
 const read = { provider, clock, index: "ord@node-a", indexes: [{ provider: other, index: "ord@node-b" }] };
@@ -681,7 +1136,8 @@ const read = { provider, clock, index: "ord@node-a", indexes: [{ provider: other
 // `recoveryStore: null` skips that check deliberately (pair.inFlightGuard: "skipped").
 const pair = await prepareEntryInscription({ sdk, did, fundingUtxos: [satUtxo, feeUtxo], satSigner, changeAddress, feeRate, network, ...read, recoveryStore });
 pair.carries;   // the versionIds in the metadata: genesis..anchoring entry, or the one entry
-pair.notice;    // show the author before sending (P9.18): { version, entries, permanent: true, activeContent, text }
+pair.notice;    // show the author before sending (P9.18): { version, body, entries, permanent: true, activeContent, cost, text }
+pair.body;      // "preview" | "full" | "none"; pair.cost: { feeRate, commitFee, revealFee, total, postage } in sats
 pair.offChain;  // what Bitcoin will not hold: { resources, identities (did:vh/did:webvh signers), onBitcoin, replication: "not-guaranteed" }
 // Send it: re-reads the sat and verifies through the entry again (still next, no other pair in flight, the indexes
 // agree, the sat still in the pair's funding input; P9.6, P9.10, P9.18), then persists before each broadcast.
@@ -773,47 +1229,54 @@ received.report.ownership?.output;                           // compare with the
   signed spending transactions: keep the directory private. The regtest
   restart journey kills a writer between commit and reveal and resumes the
   identical pair in a fresh process (#975).
-- **What is inscribed (P9.17, P14.12; owner decision of 1 November 2026,
-  originals-spec #53).** An Originals inscription has three parts:
+- **What is inscribed (P9.17, P14.12; owner decisions of 1 and 18 November
+  2026, originals-spec #53 and PR 64).** An Originals inscription has three
+  parts:
   - **Metadata** (ord tag 5): the CBOR encoding of a JSON array of the
     entries it carries, each parsed from its exact stored line, split into
     data pushes of at most 520 bytes. The JSON-to-CBOR mapping is ord's for
     `--json-metadata` and is PROVISIONAL: objects are maps with text keys in
     the object's order, integers in shortest form.
-  - **Content type** (ord tag 1): the `mediaType` of the resource in the last
-    entry.
-  - **Body**: the exact stored bytes of the resource version the last entry's
-    descriptor names, with no content encoding.
+  - **Content type** (ord tag 1) and **body**, set by the last entry: the
+    exact bytes of the preview it names, under the preview's media type (the
+    default); or, when it names none, the exact stored bytes of the resource
+    version its descriptor names under that version's media type
+    (`body: "full"`), or no body at all and no content type (the default
+    with no preview). Never a content encoding, never a delegate.
 
   Until Bitcoin shows the anchor, the next inscription's metadata is the
   whole stored log from genesis through the anchoring entry, in order, the
-  anchoring entry last (`pair.carries`), and its body is the current
-  version. After the anchor, each inscription carries exactly one entry, the
-  successor of Bitcoin's accepted head, with the version that entry names as
-  its body. An entry that changes only the name or metadata inscribes the
-  current version again, so the sat's newest accepted inscription always
-  shows the Original's current version. Entries committed after the
-  anchoring entry before the anchor is accepted are not in the anchoring
-  inscription; they go one per later block once it is accepted. Metadata and
-  body together are at most 350,000 bytes. An Original whose log through the
-  anchoring entry and current version exceed that is refused
-  (`ANCHORING_LOG_TOO_LARGE`, also by `sdk.anchor` before it commits). After
-  anchoring, an entry whose inscription would exceed it is refused when it is
-  signed and when it is prepared (`INSCRIPTION_TOO_LARGE`), so it never
-  blocks later publications. A large resource leaves little room for the
-  log: anchor early. The writer needs the bytes it inscribes; if this SDK
-  does not hold the version the entry names, the pair is refused
-  (`incomplete-evidence`, `RESOURCE_BYTES_MISSING`). Non-integer numbers in
+  anchoring entry last (`pair.carries`). After the anchor, each inscription
+  carries exactly one entry, the successor of Bitcoin's accepted head. An
+  entry that changes only the name or metadata keeps its parent's preview, so
+  the sat's newest accepted inscription shows the Original's current version
+  again. Entries committed after the anchoring entry before the anchor is
+  accepted are not in the anchoring inscription; they go one per later block
+  once it is accepted. Metadata and body together are at most 350,000 bytes.
+  An Original whose log through the anchoring entry and the body it sets
+  exceed that is refused (`ANCHORING_LOG_TOO_LARGE`, also by `sdk.anchor`
+  before it commits). After anchoring, an entry whose inscription would
+  exceed it is refused when it is signed and when it is prepared
+  (`INSCRIPTION_TOO_LARGE`), so it never blocks later publications; an entry
+  with no preview can always go with no body, so only the full version, when
+  chosen, counts. Anchor early, while the log is short. The writer needs the
+  bytes it inscribes; if this SDK does not hold them, the pair is refused
+  (`incomplete-evidence`, `PREVIEW_BYTES_MISSING` or
+  `RESOURCE_BYTES_MISSING`). Non-integer numbers in
   metadata, such as `4.5`, are inscribed as the narrowest exact CBOR float,
   as ord writes them; a reader accepts any width and rejects NaN, infinities,
   negative zero and magnitudes above 2^53 − 1 (P14.3, P14.12;
   originals-spec #54).
 - **Told before inscribing (P9.18).** `pair.notice` is what the caller shows
-  the author before sending: the resource version the inscription carries,
-  and the log with its name and metadata, become public and permanent on
-  Bitcoin, and no later entry can remove them (P8.3). For active content it
-  adds that Bitcoin explorers may render the version outside this profile's
-  isolation rules (P9.7; `activeContent: true`). The active types are
+  the author before sending: whether the inscription carries the preview, the
+  full version or no body (`notice.body`); that the body, and the log with
+  its name and metadata, become public and permanent on Bitcoin, and no later
+  entry can remove them (P8.3); that the version itself stays off Bitcoin
+  unless inscribed in full; and what the pair costs at its fee rate
+  (`notice.cost`, from the built transactions: commit and reveal fees, and
+  the postage the sat keeps). For active content in the body it adds that
+  Bitcoin explorers may render it outside this profile's isolation rules
+  (P9.7; `activeContent: true`); a generated preview is WebP, never active. The active types are
   PROVISIONAL: HTML, XHTML, SVG and other `image/*+xml`, JavaScript and
   ECMAScript, XML, PDF and WASM (`isActiveContent`).
 - **Verified before inscribing (P9.18).** `prepareEntryInscription` packages
@@ -1141,6 +1604,112 @@ received.report.ownership?.output;                           // compare with the
   identity evidence. Spending requires the
   owner's explicit approval, and release evidence comes from real Core/ord
   regtest.
+
+### Bitcoin previews (P9.17, P9.18, P9.30, P14.5, P14.10, P14.12, P14.13; originals-spec PR 64)
+
+Creators pay for anchoring, and only Bitcoin is permanent. At 1 sat/vB an
+inscription with a preview of about 8 kB costs about 2,500 sats in fees,
+about US$1.50 when the owner decided it (18 November 2026), whatever the
+size of the resource. So by default an inscription's body is a **preview**
+of the version its last entry names, at most 8,192 bytes and at least 1, and
+that entry signs it: its asset state has a `preview` member, exactly
+`{mediaType, size, digest}` like a resource descriptor (the name and shape are
+PROVISIONAL, D4).
+
+```ts
+// The anchoring entry, and every later entry with a new version, may name a new preview:
+const a = await sdk.anchor(did, { parent, author, signer, sat });            // image: a generated WebP preview
+a.preview; // { status: "generated" | "supplied" | "kept" | "none", body: "preview" | "full" | "none", reason?, message, descriptor? }
+await sdk.anchor(did, { parent, author, signer, sat, preview: { bytes, mediaType: "text/plain" } }); // not an image: the author's
+await sdk.anchor(did, { parent, author, signer, sat, body: "full" });         // no preview: inscribe the full version
+await sdk.edit(did, { parent, resource: { bytes }, author, signer });          // a new version: a new preview, or none
+await sdk.edit(did, { parent, name, author, signer });                         // the same version: the parent's preview
+await sdk.edit(did, { parent, name, author, signer, body: "full" });          // ...or none, until the version next changes
+// Inscribing: the preview the entry names; with none, no body, or the full version when the entry was
+// committed with `body: "full"` (kept with it, so a resumed or delegated inscription keeps it) or when passed:
+await prepareEntryInscription({ ...params, body: "full" });
+// The generator alone (browser and Node): deterministic, WASM loaded only when called.
+const r = await generateImagePreview(bytes, "image/png");                   // { status: "generated", preview } | { status: "failed", failure }
+configurePreviewCodecs({ resvgWasm: new URL("/assets/resvg.wasm", location.href) }); // SVG in a browser
+```
+
+- **Images (P9.30).** For a version whose `mediaType` is an `image/` type,
+  compared case-insensitively (`Image/PNG` too, and `image/svg+xml`), the
+  writer generates the preview as `image/webp`; the author never supplies it
+  (`PREVIEW_OF_IMAGE_SUPPLIED`). `generateImagePreview` decodes by signature,
+  not by declared type: PNG (an APNG's default image), JPEG (EXIF
+  orientation applied), WebP (an animated WebP's first frame), AVIF, GIF (its
+  first frame) and SVG (rasterised with resvg, so a preview of an SVG is never
+  active content; no fonts are loaded, so text is not drawn). It scales the
+  longest edge through 512, 384, 256, 192, 128, 96, 64, 48 and 32 pixels,
+  never up, and encodes at quality 80 down to 40 at each size, largest first,
+  then at 30 down to 5, until the WebP fits 8,192 bytes. One WASM build of
+  libwebp, the scalar one, encodes in browsers and in Node alike, so the same
+  bytes give the same preview everywhere. Codecs: `@jsquash/webp` (encode and
+  decode), `@jsquash/png`, `@jsquash/jpeg`, `@jsquash/avif`,
+  `@resvg/resvg-wasm` and `omggif`, each a dynamic import: nothing loads
+  until a preview is made. In a browser the jsquash codecs fetch their WASM
+  next to themselves (bundlers emit it as an asset); resvg's WASM has no such
+  default, so give it with `configurePreviewCodecs({ resvgWasm })`, or an SVG
+  gets no preview there. Sizes, qualities and settings are PROVISIONAL.
+- **No preview (P9.30).** An image the writer cannot decode (BMP, TIFF,
+  HEIC, ICO, damaged bytes, or more than 50 million pixels, counting the
+  first frame of an animation and every image an SVG embeds, or no size in
+  its header), or cannot fit in 8,192 bytes, or whose bytes the
+  SDK does not hold, gets none: the commit's `preview` says so
+  (`status: "none"`, `reason: "undecodable" | "too-large" |
+  "version-bytes-missing"`), and the caller must tell the author. A version of
+  any other type gets the author's `preview` (any media type, 1 to 8,192
+  bytes: `PREVIEW_EMPTY`, `PREVIEW_TOO_LARGE`) or none (`not-an-image`).
+  With none, the inscription has no body unless the full version is chosen:
+  with `body: "full"` when the entry is committed, a choice the SDK keeps
+  with the entry (`chosenBody`; the store's optional `putBodyChoice`, which
+  `MemoryStore` and `FileStore` implement), so every later
+  `prepareEntryInscription` inscribes it in full and refuses another body
+  (`BODY_CHOICE_CONFLICT`), and `submitEntryInscription` sends no pair without
+  it (`PAIR_BODY_MISMATCH`); or with `body: "full"` passed to
+  `prepareEntryInscription`. An entry that names a preview cannot be
+  inscribed in full (`PREVIEW_NAMED`).
+- **Where previews go (P9.30, P14.5).** Previews are made only for Bitcoin:
+  an entry whose aliases list no did:btco DID never names one, and a choice
+  for one is refused (`PREVIEW_NOT_FOR_BITCOIN`). The anchoring entry may
+  name one. An entry with a new version names a new preview or none, never
+  its parent's: if the regenerated WebP is byte-identical to the parent's
+  (the same pixels in other bytes), the search goes on to another size or
+  quality. An entry that keeps the version, a deactivation included, keeps
+  its parent's preview, or with `body: "full"` names none, which lasts until
+  the version next changes; a new preview for it is refused
+  (`PREVIEW_NEEDS_NEW_VERSION`). An editor whose grant allows the resource
+  names the preview of its new version; it cannot change or drop a preview
+  otherwise (`outside-grant`, P5.16). The signer is shown the preview it
+  signs (`describeEntry`: "Preview for Bitcoin").
+- **Verifying (P9.17, P14.12).** `verifyOriginal` rejects, and `@originals/vh`'s
+  builders refuse, a `preview` before the anchoring entry, of 0 bytes or over
+  8,192 (`limit-exceeded`), of another media type than `image/webp` for an
+  image version, with a parameter, a non-canonical digest or another member,
+  or that breaks the version rules above. An inscription whose last entry
+  names a preview is rejected as a whole unless its body is exactly that
+  preview under its media type (`body-not-the-preview`,
+  `content-type-mismatch`), the full version and no body included; with none
+  named, unless its body is the version or absent with no content type
+  (`body-not-the-resource`, `content-type-without-body`). An empty body is a
+  body, the version only when its size is 0. An Originals inscription that
+  names a delegate is rejected (`names-a-delegate`, PROVISIONAL). Each
+  accepted inscription reports its `body`: `"preview"`, `"version"` or
+  `"none"`. A preview verifies the preview only: the version is reported
+  unavailable unless its bytes are obtained elsewhere, never verified because
+  the preview matched (P7.4). A preview is not a version (P4.4) and is not in
+  the derived DID document (P14.9). Readers tell a body of no bytes from no
+  body by ord's null content length (`SatInscription.noBody`).
+- **Packages and carried files (P14.10, P7.16).** An evidence package holds
+  no preview under `resources/` and never lists one as missing: a package
+  without previews is complete. A carried file is never made from a preview
+  (`CARRIER_PREVIEW`).
+- **Not normative: waiting for fees.** `waitForFeeRate({ currentFeeRate,
+  maxFeeRate, intervalMs, signal })` (`@originals/sdk/originals/bitcoin`)
+  resolves once the caller's rate source is at or below a ceiling; the
+  caller decides whether to wait. By default nothing waits: the SDK
+  inscribes at the fee rate given, and tells the author the cost first.
 
 ### Inscription time at scale (#973)
 

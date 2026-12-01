@@ -12,3 +12,6 @@ export * from "./alias.js";
 export * from "./bitcoin.js";
 export * from "./btco.js";
 export * from "./cbor.js";
+export * from "./carried.js";
+export * from "./parent.js";
+export * from "./scope.js";

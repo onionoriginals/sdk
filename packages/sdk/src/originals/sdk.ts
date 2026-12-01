@@ -37,31 +37,57 @@
  *   fetches and verifies the host's new head and has the caller's signer sign
  *   the caller's reconciled change against it; the SDK never merges or signs
  *   on its own.
+ * - Signer sets (P5.19–P5.23): `create` with `authors:
+ *   {threshold, members}` and every member's signer, and `edit` (or
+ *   `deactivate`, `publish`, `anchor`) with the signer references of an
+ *   author entry and their `signers`. When the signers are not all present,
+ *   `prepare*` makes a draft, `cosign` adds one signer's proof at a time, and
+ *   `commitDraft` commits once every signer the entry names has signed.
  */
 import { OriginalsError } from "@originals/vh";
-import { multibaseEncode } from "@originals/vh/crypto";
-import { isJsonObject, parseJson, type JsonObject } from "@originals/vh/json";
-import { serializeLog, vhHash, type LogEntry, type UnsignedEntry } from "@originals/vh/log";
+import { bytesView, multibaseEncode, snapshotBytes, type DataIntegrityProof } from "@originals/vh/crypto";
+import { canonicalize, isJsonObject, parseJson, type JsonObject } from "@originals/vh/json";
+import { serializeLog, utf8Length, vhHash, type LogEntry, type UnsignedEntry } from "@originals/vh/log";
 import {
   prepareCreateOriginal,
   prepareDeactivateOriginal,
   prepareUpdateOriginal,
   checkAlias,
   resourceDigest,
+  resourceDigestAsync,
   signerLocation,
   verifyAuthorHistory,
   verifyOriginal,
+  authorRefsOf,
   parseBtcoAlias,
+  anchoringIndex,
+  carriedDisclosure,
+  locateCarrier,
+  readCarriedFile,
+  writeCarriedFile,
   ORIGINALS_INSCRIPTION_MAX_BYTES,
+  ORIGINALS_LIMITS,
+  isImageMediaType,
+  checkScopeChange,
+  outsideGrant,
+  DEFAULT_SCOPE_VIEWS,
+  type ScopeCheck,
+  type Carrier,
+  type CarriedDisclosure,
+  type CarriedFileReport,
   type AliasEvidence,
   type AliasReport,
   type AssetState,
   type AuthorDidEvidence,
   type AuthorRef,
+  type AuthorSet,
   type EditorGrant,
   type EditorRef,
   type EntryState,
   type OriginalsReport,
+  type ParentEvidence,
+  type ParentRef,
+  type PreviewDescriptor,
   type ResourceDescriptor,
   type ResourceVersion,
   type RetainedVersions,
@@ -71,13 +97,15 @@ import {
 } from "@originals/vh/originals";
 import { didWebvhFilesUrl, didWebvhLogUrl, parseDidWebvh } from "@originals/vh/webvh";
 import { inscriptionMetadata } from "./inscription.js";
-import { MANIFEST, signerPath, readEvidence, readEvidenceFiles, readManifest, writeEvidence, type EvidenceContents, type EvidenceManifest, type MissingItem } from "./evidence.js";
+import { isLocalCopy } from "./local-copy.js";
+import { MANIFEST, parentDidOf, parentPath, signerPath, readEvidence, readEvidenceFiles, readManifest, writeEvidence, type EvidenceContents, type EvidenceManifest, type MissingItem } from "./evidence.js";
 import { HOSTED_PREFIX, assertHostable, type HostedFetch, type RetrievalLimits } from "./hosting.js";
 import { Retrieval, retrievalPlan } from "./retrieval.js";
 import { describeEntry, summarize, type EntrySummary, type OriginalsSigner } from "./signer.js";
 import type { HostAnswer, SharedHost } from "./shared.js";
 import { MemoryStore, headOf, higherVersion, refusedVersionId, staleHead, type OriginalsStore, type StoredRefused } from "./store.js";
 import type { ZipLimits } from "./zip.js";
+import type { PreviewReport } from "./preview.js";
 
 export type AuthorSource = AuthorDidEvidence[] | ((did: string) => Promise<AuthorDidEvidence | undefined>);
 
@@ -98,6 +126,12 @@ export interface OriginalsSDKOptions {
    * Its byte budget defaults to `archiveLimits.maxTotalBytes`.
    */
   retrievalLimits?: RetrievalLimits;
+  /**
+   * The largest resource version this SDK publishes or sends to a shared host, in bytes. It may
+   * lower the 64 MiB a hosted reader fetches (P8.5, P14.13), for a host that serves less, but never
+   * raise it: a larger value is held to 64 MiB. Defaults to 64 MiB.
+   */
+  hostedResourceLimit?: number;
   /**
    * Retrieve a did:webvh signer identity's log where P5.14 says to find it:
    * at the location of the DID in the verification method id of the latest
@@ -150,9 +184,29 @@ export interface CreateInput {
   metadata?: JsonObject;
   /** The Original's one resource (P4.1). */
   resource: ResourceInput;
-  author: AuthorRef;
+  /** The author: give this, or `authors` for a signer set. */
+  author?: AuthorRef;
+  /**
+   * A signer set instead of one author (P5.19–P5.23): every
+   * member's reference, since every member signs genesis (P5.19), and the
+   * threshold of members that signs each later author entry (P5.20).
+   */
+  authors?: { threshold: number; members: AuthorRef[] };
   /** Editor grants (P5.15; PROVISIONAL member names, D4). */
   editors?: EditorGrant[];
+  /**
+   * A parent Original whose editor grants this one inherits, and the pin: a
+   * versionId of the parent's log (P5.24). Set only now; later entries may
+   * only advance the pin. The parent's author has no authority here.
+   */
+  parent?: ParentRef;
+}
+
+/** Who signs: one signer, or each signer of a set Original's author entry (P5.19). */
+export interface SignersInput {
+  signer?: OriginalsSigner;
+  /** A set Original's author entry: one signer per signer reference, in any order (P5.22). */
+  signers?: OriginalsSigner[];
 }
 
 export interface EditInput {
@@ -162,8 +216,17 @@ export interface EditInput {
   metadata?: JsonObject | null;
   /** The resource's next version; omitted keeps the current one (P4.1). Earlier versions stay in history (P8.3). */
   resource?: ResourceChange;
-  /** The author reference: required for an author's edit; an editor's edit carries its parent's (P5.16). */
-  author?: AuthorRef;
+  /**
+   * The author reference: required for an author's edit; an editor's edit
+   * carries its parent's (P5.16). For a set Original, the references of the
+   * members that sign it: at least the parent's threshold (P5.20).
+   */
+  author?: AuthorRef | AuthorRef[];
+  /**
+   * Replace the signer set, or introduce one in a single-author Original
+   * (P5.20, P5.21): every added member signs. Author only.
+   */
+  authors?: AuthorSet;
   /**
    * Edit as a granted editor (P5.16): the editor DID, its verification method
    * and exact versionId. The signer is the editor's key. The grant in the
@@ -172,6 +235,73 @@ export interface EditInput {
   editor?: EditorRef;
   /** Replace the editor grants; null removes them all (P5.15, P5.17). Author only. */
   editors?: EditorGrant[] | null;
+  /**
+   * For an anchored Original, what its inscription carries (P9.30): see
+   * `PreviewChoice`. Refused for an Original no anchoring entry has been
+   * signed for: previews are made only for Bitcoin (PREVIEW_NOT_FOR_BITCOIN).
+   */
+  body?: PreviewChoice["body"];
+  preview?: PreviewChoice["preview"];
+  /**
+   * For a child Original, the version of its parent's log this entry pins
+   * (P5.24): the same as, or later than, its parent entry's. By default the
+   * newest version of the parent this store holds that follows the current
+   * pin. An editor relying on an inherited grant is judged at this pin.
+   */
+  pin?: string;
+  /**
+   * An editor entry relying on a scoped grant (P5.28) is checked against the
+   * scope before anyone is asked to sign: a change outside it is refused
+   * (`SCOPE_OUTSIDE`, `outside-grant`, naming the paths or operations), and
+   * so is one the SDK cannot check (`SCOPE_UNCHECKED`, `incomplete-evidence`:
+   * an unknown scope type, a media type with no view here, or bytes this
+   * store does not hold). `"allow"` lets an unchecked one be signed anyway.
+   * The SDK still cannot verify the signed entry, so it neither commits nor
+   * submits it: `sign` returns it with `scope.status: "unchecked"`, for a
+   * verifier that holds what the check needs. Never a pass (P5.28).
+   */
+  uncheckedScope?: "refuse" | "allow";
+}
+
+/**
+ * The scope check made before signing an editor entry (P5.28): `checked`, or
+ * `unchecked` when the caller allowed it (`EditInput.uncheckedScope`).
+ */
+export interface ScopeCheckResult {
+  status: "checked" | "unchecked";
+  type: string;
+  source: "direct" | "inherited";
+  /** For an unchecked scope: why, and the objects it lacked. */
+  reason?: Extract<ScopeCheck, { status: "unchecked" }>["reason"];
+  missing?: string[];
+}
+
+/**
+ * What an entry prepared for Bitcoin names as its preview (P9.30, P14.5;
+ * owner decision, 18 November 2026). Only the anchoring entry and entries
+ * after it are prepared for Bitcoin.
+ *
+ * - `body: "preview"` (the default): name a preview when the entry may name a
+ *   new one, that is, the anchoring entry or an entry with a new version: for
+ *   a version of an `image/` type, the writer generates a WebP of at most
+ *   8,192 bytes (`generateImagePreview`), never the author; for any other
+ *   type, the author's `preview`, or none. An entry that keeps the version
+ *   keeps its parent's preview, or none. With none named, the inscription has
+ *   no body unless the full version is chosen when inscribing.
+ * - `body: "full"`: name no preview, so the inscription can carry the full
+ *   version, within 350,000 bytes with its entries (P9.17). For an entry that
+ *   keeps the version, this removes the parent's preview until the version
+ *   next changes. The choice is kept with the entry (`chosenBody`, the
+ *   store's `putBodyChoice`): `prepareEntryInscription` inscribes the full
+ *   version by default and refuses another body (BODY_CHOICE_CONFLICT).
+ *
+ * Whatever is named, the commit's `preview` says what, or why none, so the
+ * author can be told (P9.30).
+ */
+export interface PreviewChoice {
+  body?: "preview" | "full";
+  /** The author's preview of a version that is not an image: any media type, 1 to 8,192 bytes. */
+  preview?: { bytes: Uint8Array; mediaType: string };
 }
 
 export interface Draft {
@@ -186,8 +316,16 @@ export interface Draft {
   readonly summary: EntrySummary;
   /** What the signer is shown (P5.11): `describeEntry(summary)`. */
   readonly display: string;
-  /** New resource bytes by digest. */
+  /** New resource bytes by digest, and the bytes of a preview the entry names (P9.30). */
   readonly bytes: ReadonlyMap<string, Uint8Array>;
+  /** For an entry prepared for Bitcoin: the preview it names, or why none, to tell the author (P9.30). */
+  readonly preview?: PreviewReport;
+  /**
+   * The proofs collected so far by `cosign`, in the order they came (P5.22). `commitDraft` orders them by signer once every signer has signed.
+   */
+  readonly proofs?: readonly DataIntegrityProof[];
+  /** `EditInput.uncheckedScope`: an unchecked scope is signed only with `"allow"` (P5.28). */
+  readonly uncheckedScope?: "refuse" | "allow";
 }
 
 /** A signed entry verified against its exact parent, not yet history (P6.1). */
@@ -201,8 +339,16 @@ export interface SignedCandidate {
   /** The entry as one JSON line, no newline: the exact bytes a host stores and compares (P6.7). */
   readonly line: string;
   readonly summary: EntrySummary;
-  /** New resource bytes by digest. */
+  /** New resource bytes by digest, and the bytes of a preview the entry names (P9.30). */
   readonly bytes: ReadonlyMap<string, Uint8Array>;
+  /** For an entry prepared for Bitcoin: the preview it names, or why none (P9.30). */
+  readonly preview?: PreviewReport;
+  /**
+   * An editor entry signed with an unchecked scope (`uncheckedScope: "allow"`,
+   * P5.28): this SDK cannot verify it, so it is never committed or submitted
+   * here; its `line` is for a verifier that holds what the check needs.
+   */
+  readonly scope?: ScopeCheckResult;
 }
 
 /**
@@ -246,9 +392,12 @@ export interface ReconcileInput {
   host: SharedHost;
   /** The refused candidate this reconciles, if any; it is forgotten once the reconciled one is accepted. */
   refused?: string;
-  author: AuthorRef;
+  /** The author reference, or a set Original's signer references (P5.19). */
+  author: AuthorRef | AuthorRef[];
   /** An authorized signer: the SDK never signs on anyone's behalf (P6.8). */
-  signer: OriginalsSigner;
+  signer?: OriginalsSigner;
+  /** A set Original's signers, one per signer reference (P5.19). */
+  signers?: OriginalsSigner[];
   /**
    * The reconciled change, or a function that returns it from the new head
    * and the refused candidate. Required: the SDK never merges (P6.8).
@@ -278,6 +427,13 @@ export interface OriginalView {
 export interface CommitResult {
   status: "committed" | "duplicate";
   original: OriginalView;
+  /**
+   * For an entry prepared for Bitcoin (the anchoring entry and every later
+   * one): the preview it names, or why none. Show `message` to the author: an
+   * image the writer could not decode, or could not fit in 8,192 bytes, gets
+   * no preview, and the author must be told (P9.30).
+   */
+  preview?: PreviewReport;
 }
 
 export interface EvidencePackage {
@@ -289,6 +445,14 @@ export interface LoadedEvidence {
   manifest: EvidenceManifest;
   report: OriginalsReport;
   reasons: string[];
+  /**
+   * P7.14: for an anchored Original read without the anchor (no `bitcoin`
+   * evidence), the versionIds of the anchoring entry and every later entry
+   * in this copy. They are not checked against the anchor: `report` covers at
+   * most the entries before the anchoring entry, with `bitcoin-evidence-missing`
+   * among `reasons`. Empty otherwise.
+   */
+  notCheckedAgainstAnchor: string[];
 }
 
 export interface PublishedOriginal extends LoadedEvidence {
@@ -306,9 +470,89 @@ export interface PublishedOriginal extends LoadedEvidence {
   verified: boolean;
 }
 
+/**
+ * Leave resource versions' bytes out of a package (P7.1, P7.4, P14.10): a
+ * partial package lists each as a missing resource item, so a reader that
+ * already holds them (a server one save behind) is sent only what it lacks.
+ * A version is left out when it is one of the first `throughVersion`
+ * versions or its digest is in `digests`, unless a version that is packaged
+ * names the same bytes. Leaving bytes out never changes what verifies:
+ * missing bytes are unavailable content, never a failure (P7.3).
+ */
+export interface OmitResources {
+  throughVersion?: number;
+  digests?: Iterable<string>;
+}
+
+export interface PackageOptions {
+  /** Package through this checkpoint rather than the head (P7.1, P7.6). */
+  checkpoint?: string;
+  omitResources?: OmitResources;
+}
+
+export interface ImportOptions {
+  /** Refuse (IMPORT_REJECTED) a package for any other Original, before anything is stored. */
+  original?: string;
+  /**
+   * Accept a partial package only when this store already holds the bytes of
+   * every version it leaves out, each matching its digest, and refuse one
+   * whose packaged bytes do not match (P4.3). Checked before anything is
+   * stored: RESOURCES_NOT_HELD (unavailable-bytes, `details.missing`) or
+   * RESOURCE_DIGEST_MISMATCH (invalid-evidence).
+   */
+  requireResources?: boolean;
+}
+
 export interface ImportResult {
   status: "imported" | "already-current" | "kept-newer-local" | "conflict";
   original: OriginalView;
+}
+
+/**
+ * Where a carried file's checkpoint comes from (P7.15): the head or an exact
+ * committed checkpoint, and for an anchored Original what an adapter read
+ * from its anchoring sat, without which no checkpoint from the anchoring
+ * entry on is accepted.
+ */
+export interface CarryOptions {
+  checkpoint?: string;
+  bitcoin?: SatEvidence[];
+}
+
+/**
+ * A carried file (P7.11): the version's exact bytes with the log from genesis
+ * through the checkpoint in its media type's carrier. It is never an evidence
+ * package and makes no claim to be complete.
+ */
+export interface CarriedFile {
+  kind: "carried-file";
+  bytes: Uint8Array;
+  original: string;
+  checkpoint: string;
+  mediaType: string;
+  carrier: Carrier;
+  /** What the file discloses, as the user was told before it was written (P7.15). */
+  disclosure: CarriedDisclosure;
+}
+
+export interface ReadCarriedOptions {
+  /**
+   * The caller's explicit opt-in to resolve the signer DIDs the carried log
+   * names, through the configured `authors` source when it is a function
+   * (P7.13, P8.5). Without it only signer histories this store retained, or
+   * the configured `authors` list, are used, and no request is made: a file
+   * opened, previewed or imported never resolves a DID.
+   */
+  resolveSigners?: boolean;
+  /** A file name, extension or declared media type: only a hint of which carrier to try first (P14.14). */
+  hint?: string;
+  /** What an adapter read from the anchoring sat of an anchored Original (P7.14). */
+  bitcoin?: SatEvidence[];
+}
+
+export interface ImportCarriedOptions extends ReadCarriedOptions {
+  /** Refuse (IMPORT_REJECTED) a carried log of any other Original. */
+  original?: string;
 }
 
 /** One candidate for a signer DID's evidence, with the versionIds of its log that verify (P7.8). */
@@ -359,6 +603,134 @@ function sdkError(category: ConstructorParameters<typeof OriginalsError>[0], cod
   throw new OriginalsError(category, code, message, details);
 }
 
+const typedArrayBufferOf = (() => {
+  // eslint-disable-next-line @typescript-eslint/unbound-method
+  const get = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype) as object, "buffer")!.get!;
+  return (value: Uint8Array) => get.call(value) as ArrayBufferLike;
+})();
+// ArrayBuffer's own `detached` getter where the platform has it, called intrinsically: never a
+// property the caller could define on the buffer.
+// eslint-disable-next-line @typescript-eslint/unbound-method -- called with .call
+const detachedGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached")?.get;
+const isDetached = (buffer: ArrayBufferLike): boolean => {
+  if (!detachedGetter) return false;
+  try {
+    return detachedGetter.call(buffer) === true;
+  } catch {
+    return false; // a SharedArrayBuffer has no detached state
+  }
+};
+
+/**
+ * A private copy of caller bytes, from the view `bytesView` built (never the
+ * array's own properties: a Node Buffer's own `slice` would alias, and an
+ * own `constructor` could make `slice` return other bytes). An empty array
+ * is the empty resource, except that a detached or out-of-bounds view throws
+ * the TypeError it did: this realm's own `slice` validates the array before
+ * it would look at anything else, so for those it throws first.
+ */
+function copyBytes(view: Uint8Array, original: Uint8Array): Uint8Array {
+  if (view.length > 0) return new Uint8Array(view);
+  if (isDetached(typedArrayBufferOf(original))) Uint8Array.prototype.slice.call(original);
+  // Validates without creating anything: throws for an out-of-bounds view of a shrunk buffer.
+  Uint8Array.prototype.fill.call(original, 0, 0, 0);
+  return new Uint8Array(0);
+}
+
+/**
+ * The bytes of the resource version `digest` names (P4.3), or undefined: a
+ * private copy taken when this is called, before anything is awaited, and the
+ * copy is what is hashed and returned. Every size and every caller alike
+ * (`resourceBytes`, pending and refused drafts, `package`, kept evidence): the
+ * bytes returned, archived or stored are exactly the bytes whose digest was
+ * checked, whatever a store, host or caller later does to its own buffer. As
+ * when the digest was computed synchronously, the answer is the bytes as they
+ * were when read. An empty view (a detached buffer's, say) is the empty
+ * resource it hashed as; a value that is not a Uint8Array is hashed as given,
+ * and refused as it was.
+ */
+/**
+ * P5.28, P5.6: an entry signed with an unchecked scope does not verify here, so this SDK never keeps
+ * it as history or sends it as an accepted save; its `line` goes to a verifier that can check it.
+ */
+function uncheckedNotKept(candidate: SignedCandidate, what: "committed" | "submitted"): void {
+  if (candidate.scope?.status === "unchecked") {
+    sdkError("incomplete-evidence", "SCOPE_UNCHECKED", `${candidate.versionId} was signed with its ${candidate.scope.type} scope unchecked (${candidate.scope.reason ?? "unchecked"}); this SDK cannot verify it, so it is not ${what} here (P5.28)`, { ...candidate.scope });
+  }
+}
+
+async function checkedBytes(data: Uint8Array, digest: string): Promise<Uint8Array | undefined> {
+  // A Uint8Array of any realm (an iframe's or a `vm` context's too) is copied through its internal
+  // slots; a store handing over another realm's buffer gets the same guarantee as any other.
+  const copy = snapshotBytes(data);
+  if (copy === undefined) return resourceDigest(data) === digest ? data : undefined;
+  return (await resourceDigestAsync(copy)) === digest ? copy : undefined;
+}
+
+interface SigningContext {
+  stored: string;
+  parentEntry?: UnsignedEntry;
+  predecessor?: string;
+  afterAnchor: boolean;
+}
+
+/**
+ * P9.17 (originals-spec #53): after the anchoring entry each entry is published in an inscription
+ * of its own, its metadata and the body it plans (P9.30) together at most 350,000 bytes. One that
+ * could never be inscribed would block every later publication, so it is not signed into history.
+ */
+function checkInscribable(e: LogEntry, preview: PreviewReport | undefined): void {
+  const size = inscriptionMetadata([JSON.stringify(e)]).length + plannedBody(e, preview);
+  if (size > ORIGINALS_INSCRIPTION_MAX_BYTES) {
+    sdkError("limit-exceeded", "INSCRIPTION_TOO_LARGE", `entry ${e.versionId} and the resource version it names would be ${size} bytes; an inscription holds at most ${ORIGINALS_INSCRIPTION_MAX_BYTES} (P9.17)`, { size, limit: ORIGINALS_INSCRIPTION_MAX_BYTES });
+  }
+}
+
+/** The references whose proofs an entry needs, in proof order: its editor, its author, or a set Original's signers (P5.2, P5.16, P5.22). */
+function namedSigners(entry: UnsignedEntry): AuthorRef[] {
+  const state = entry.state as unknown as EntryState;
+  return state.editor ? [state.editor] : authorRefsOf(state);
+}
+
+/**
+ * The signers given, with the proofs already collected, are exactly the signers the entry names
+ * (P5.19), checked before anyone is asked to sign: none outside it, none twice, none left out.
+ */
+function checkCoverage(named: AuthorRef[], had: readonly DataIntegrityProof[], signers: OriginalsSigner[]): void {
+  const vms = [...had.map((p) => p.verificationMethod), ...signers.map((s) => s.verificationMethod)];
+  for (const vm of vms) {
+    if (!named.some((r) => r.verificationMethod === vm)) sdkError("invalid-evidence", "SIGNER_NOT_NAMED", `${vm} is not a signer this entry names (P5.22)`);
+  }
+  if (new Set(vms).size !== vms.length) sdkError("invalid-evidence", "PROOF_DUPLICATE", "a signer is given twice, or has already signed this draft");
+  const missing = named.filter((r) => !vms.includes(r.verificationMethod));
+  if (missing.length > 0) {
+    const code = signers.length === 0 ? "PROOF_MISSING" : "SIGNER_MISSING";
+    sdkError("unauthorized-key", code, `the entry names ${missing.map((r) => r.did).join(", ")} as signers; ${signers.length === 0 ? "they have not cosigned" : "no signer was given for them"} (P5.22)`);
+  }
+}
+
+/** The proofs in the order of the signer references (P5.22). */
+function ordered(named: AuthorRef[], proofs: DataIntegrityProof[]): DataIntegrityProof[] {
+  return named.map((r) => proofs.find((p) => p.verificationMethod === r.verificationMethod)!);
+}
+
+/** `signers`, or the one `signer`, or undefined when neither is given (a draft). */
+function signersOf(input: SignersInput): OriginalsSigner | OriginalsSigner[] | undefined {
+  if (input.signers !== undefined && input.signer !== undefined) sdkError("invalid-evidence", "INPUT_INVALID", "give `signer`, or `signers` for a set Original's author entry, not both");
+  if (input.signers !== undefined && !Array.isArray(input.signers)) sdkError("invalid-evidence", "INPUT_INVALID", "`signers` is an array of signers");
+  return input.signers ?? input.signer;
+}
+
+/** A create's signer set (P5.19): the members as signer references and the set they form, or undefined for one author. */
+function signerSetOf(input: CreateInput): { author: AuthorRef[]; authors: AuthorSet } | undefined {
+  if (input.authors === undefined) return undefined;
+  if (input.author !== undefined) sdkError("invalid-evidence", "INPUT_INVALID", "give `author`, or `authors` for a signer set (P5.19), not both");
+  const a = input.authors;
+  if (typeof a !== "object" || a === null || !Array.isArray(a.members)) sdkError("invalid-evidence", "INPUT_INVALID", "authors is {threshold, members}: the members' author references (P5.19)");
+  exactKeys(a, ["threshold", "members"], "authors");
+  return { author: a.members, authors: { threshold: a.threshold, dids: a.members.map((m) => m?.did) } };
+}
+
 function exactKeys(value: object, allowed: string[], where: string): void {
   for (const key of Object.keys(value)) {
     if (!allowed.includes(key)) sdkError("invalid-evidence", "INPUT_INVALID", `${where} has an unknown field ${key}`);
@@ -373,19 +745,64 @@ function versionIds(log: string): string[] {
   return lines(log).map((line) => (parseJson(line) as { versionId: string }).versionId);
 }
 
+/** The pin a log's last entry names (P5.24), unverified; undefined when it names none. */
+function lastPin(log: string): string | undefined {
+  const all = lines(log);
+  try {
+    const pin = (JSON.parse(all[all.length - 1]) as { state?: { asset?: { parent?: { versionId?: unknown } } } }).state?.asset?.parent?.versionId;
+    return typeof pin === "string" ? pin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The index of a log's anchoring entry, its first naming a did:btco alias (P9.10), before verification; -1 with none or an unreadable line. */
+function anchoringIndexOf(logLines: string[]): number {
+  try {
+    return anchoringIndex(logLines.map((line) => JSON.parse(line) as unknown));
+  } catch {
+    return -1; // verification reports the malformed line
+  }
+}
+
+/** A line's versionId as written, before verification, if it names one. */
+function versionIdOfLine(line: string): string[] {
+  try {
+    const v = (JSON.parse(line) as { versionId?: unknown }).versionId;
+    return typeof v === "string" ? [v] : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Lines of a log, each ending in its line feed: the leading lines' exact text (P14.2). */
+function serializeLines(logLines: string[]): string {
+  return logLines.map((line) => `${line}\n`).join("");
+}
+
 /** The signer identity DIDs a log names: its author and each editor of an editor entry (P7.1), before verification. */
 function signerDidsOf(log: string): string[] {
-  const dids = new Set<string>();
+  return [...signerRolesOf(log).keys()];
+}
+
+/**
+ * Each signer identity DID a log names, with its role: the author, each signer of a set Original
+ * (P5.19), and each editor of an editor entry (P7.1), before verification. A DID named as an
+ * author anywhere is an author.
+ */
+function signerRolesOf(log: string): Map<string, "author" | "editor"> {
+  const dids = new Map<string, "author" | "editor">();
   for (const line of lines(log)) {
     try {
-      const entry = JSON.parse(line) as { state?: { author?: { did?: unknown }; editor?: { did?: unknown } } };
-      if (typeof entry.state?.author?.did === "string") dids.add(entry.state.author.did);
-      if (typeof entry.state?.editor?.did === "string") dids.add(entry.state.editor.did);
+      const entry = JSON.parse(line) as { state?: { author?: { did?: unknown } | Array<{ did?: unknown }>; editor?: { did?: unknown } } };
+      const author = entry.state?.author;
+      for (const ref of Array.isArray(author) ? author : [author]) if (typeof ref?.did === "string") dids.set(ref.did, "author");
+      if (typeof entry.state?.editor?.did === "string" && !dids.has(entry.state.editor.did)) dids.set(entry.state.editor.did, "editor");
     } catch {
       // Verification reports the malformed line.
     }
   }
-  return [...dids];
+  return dids;
 }
 
 type ChainedEntry = JsonObject & { versionId: string };
@@ -428,12 +845,16 @@ function chainedEntries(log: string): ChainedEntry[] {
  */
 function retrievableIdentities(chained: ChainedEntry[], verified: number): string[] {
   const out = new Set<string>();
-  const author = isJsonObject(chained[0]?.state) && isJsonObject(chained[0].state.author) ? chained[0].state.author.did : undefined;
-  if (typeof author === "string") out.add(author);
+  // The author, or every member of a set Original's genesis set, who all sign it (P5.19).
+  const genesis = isJsonObject(chained[0]?.state) ? chained[0].state.author : undefined;
+  for (const author of Array.isArray(genesis) ? genesis : [genesis]) if (isJsonObject(author) && typeof author.did === "string") out.add(author.did);
   for (const entry of chained.slice(0, verified)) {
     const asset = isJsonObject(entry.state) ? entry.state.asset : undefined;
     const editors = isJsonObject(asset) && Array.isArray(asset.editors) ? asset.editors : [];
     for (const grant of editors) if (isJsonObject(grant) && typeof grant.did === "string") out.add(grant.did);
+    // A member a verified entry adds to the signer set (P5.20).
+    const set = isJsonObject(asset) && isJsonObject(asset.authors) && Array.isArray(asset.authors.dids) ? asset.authors.dids : [];
+    for (const did of set) if (typeof did === "string") out.add(did);
   }
   return [...out];
 }
@@ -462,7 +883,9 @@ function retrievableIdentities(chained: ChainedEntry[], verified: number): strin
 function identityLocations(chained: ChainedEntry[], did: string, verified: number): string[] {
   const signedBy = (i: number) => {
     const state = chained[i].state;
-    const signer = isJsonObject(state) ? (isJsonObject(state.editor) ? state.editor : state.author) : undefined;
+    // An editor entry is signed by its editor; an author entry by its author, or by each signer of a set Original (P5.19).
+    const author = isJsonObject(state) ? state.author : undefined;
+    const signer = isJsonObject(state) ? (isJsonObject(state.editor) ? state.editor : Array.isArray(author) ? author.find((r) => isJsonObject(r) && r.did === did) : author) : undefined;
     return isJsonObject(signer) && signer.did === did && typeof signer.verificationMethod === "string" ? signerLocation(signer as unknown as AuthorRef) : undefined;
   };
   for (let i = Math.min(verified, chained.length) - 1; i >= 0; i--) {
@@ -549,6 +972,19 @@ function checkAnswer(answer: unknown, did: string): HostAnswer {
   return a as HostAnswer;
 }
 
+/**
+ * A carried file's log as `did.jsonl` text: a carrier's, or a log found where
+ * no carrier is defined, whose own result P7.12 reports separately; undefined
+ * when there is none or it does not parse.
+ */
+function carriedLogText(file: Uint8Array, hint?: string): string | undefined {
+  const found = locateCarrier(file, hint !== undefined ? { hint } : {});
+  // Two root `originalLog` members: neither is read (P14.17).
+  const log = found.status === "found" ? found.log : found.status === "none" ? found.stray?.log : undefined;
+  if (log?.status !== "parsed") return undefined;
+  return log.entries.map((e) => `${JSON.stringify(e)}\n`).join("");
+}
+
 function digestsOf(log: string): string[] {
   const digests = new Set<string>();
   for (const line of lines(log)) {
@@ -563,9 +999,67 @@ function digestsOf(log: string): string[] {
   return [...digests];
 }
 
+/**
+ * An options object: absent is `{}`; anything else must be a plain object
+ * whose keys, own or inherited, are all `allowed` (INPUT_INVALID).
+ */
+function optionsObject<T extends object>(value: T | undefined, allowed: string[], where: string): T {
+  if (value === undefined) return {} as T;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) sdkError("invalid-evidence", "INPUT_INVALID", `${where} is an object`);
+  // for...in also sees inherited enumerable keys, which a plain own-key check would let through.
+  for (const key in value) {
+    if (!allowed.includes(key)) sdkError("invalid-evidence", "INPUT_INVALID", `${where} has an unknown field ${key}`);
+  }
+  return value;
+}
+
+/** Whether a resource version is to be left out of a package, from `omitResources`. */
+function omittedResources(omit: OmitResources | undefined): (v: ResourceVersion) => boolean {
+  if (omit === undefined) return () => false;
+  optionsObject(omit, ["throughVersion", "digests"], "omitResources");
+  const through = omit.throughVersion === undefined ? 0 : omit.throughVersion;
+  if (!Number.isSafeInteger(through) || through < 0) sdkError("invalid-evidence", "INPUT_INVALID", "omitResources.throughVersion is a version number, 0 or more");
+  if (omit.digests !== undefined && (typeof omit.digests !== "object" || omit.digests === null || typeof omit.digests[Symbol.iterator] !== "function")) {
+    sdkError("invalid-evidence", "INPUT_INVALID", "omitResources.digests is an iterable of digests");
+  }
+  const digests = new Set(omit.digests ?? []);
+  for (const d of digests) if (typeof d !== "string") sdkError("invalid-evidence", "INPUT_INVALID", "omitResources.digests is an iterable of digest strings");
+  return (v) => v.version <= through || digests.has(v.digest);
+}
+
+/**
+ * Every resource version a log introduces, genesis first, as verification
+ * numbers them (P4.4): one per entry whose transitions change the resource.
+ * The caller has verified the log to its last entry.
+ */
+function logResourceVersions(log: string): Array<{ version: number; digest: string; size: number; versionId: string }> {
+  const out: Array<{ version: number; digest: string; size: number; versionId: string }> = [];
+  for (const line of lines(log)) {
+    const entry = parseJson(line) as { versionId: string; state: { transitions: unknown[]; asset: { resource: { digest: string; size: number } } } };
+    if (entry.state.transitions.length === 0) continue;
+    const { digest, size } = entry.state.asset.resource;
+    out.push({ version: out.length + 1, digest, size, versionId: entry.versionId });
+  }
+  return out;
+}
+
+/**
+ * The body an entry's inscription carries at least (P9.17, P9.30): its
+ * preview, the full version when the author chose it, or none. An entry with
+ * no preview can always be inscribed with no body, so only that choice makes
+ * the full version count.
+ */
+function plannedBody(entry: { state: unknown }, report: PreviewReport | undefined): number {
+  const asset = (entry.state as EntryState).asset;
+  if (asset.preview) return asset.preview.size;
+  return report?.body === "full" ? asset.resource.size : 0;
+}
+
 export class OriginalsSDK {
   private readonly store: OriginalsStore;
   private readonly clock: () => number;
+  /** Originals this instance first stored from a carried file, for a store that keeps no mark itself (P7.13). */
+  private readonly carriedImports = new Set<string>();
 
   private constructor(private readonly options: OriginalsSDKOptions) {
     this.store = options.store ?? new MemoryStore();
@@ -591,13 +1085,14 @@ export class OriginalsSDK {
    * short of it is stale; evidence that diverges is an identity fork, reported
    * as incomplete identity evidence (AUTHOR_DID_FORK), never as the package's.
    */
-  private async authorEvidence(log: string, supplied: AuthorDidEvidence[] = [], others: string[] = [], retained?: RetainedVersions): Promise<AuthorDidEvidence[]> {
+  private async authorEvidence(log: string, supplied: AuthorDidEvidence[] = [], others: string[] = [], retained?: RetainedVersions, optIn?: boolean): Promise<AuthorDidEvidence[]> {
     const out: AuthorDidEvidence[] = [];
+    const resolve = await this.mayResolve(log, optIn);
     // Other branches compared with this log are verified too, and their editors may differ (P6.6).
     const dids = [...new Set([log, ...others].flatMap(signerDidsOf))];
     for (const did of dids) {
       const given = supplied.find((a) => a.did === did);
-      const candidates = [...(given ? [given] : []), ...(await this.configuredAndStored(did))];
+      const candidates = [...(given ? [given] : []), ...(await this.configuredAndStored(did, resolve))];
       const found = newestEvidence(await Promise.all(candidates.map((c) => this.held(c))));
       if (!found) continue;
       out.push(found.chosen);
@@ -610,10 +1105,30 @@ export class OriginalsSDK {
     return out;
   }
 
-  /** The author source's evidence for `did`, then this store's, as candidates (P7.8). */
-  private async configuredAndStored(did: string): Promise<AuthorDidEvidence[]> {
+  /**
+   * P7.13 (PROVISIONAL, as carried logs are): whether reading the Original
+   * `log` names may make resolver requests (a function `authors` source,
+   * `identityFetch`). Not for one first stored by importing a carried file,
+   * since the import was no opt-in to resolve, unless the caller opts in for
+   * this read (`optIn` true). `optIn` false makes no request at all: the
+   * read that ends an import of a carried file without the caller's opt-in.
+   */
+  private async mayResolve(log: string, optIn?: boolean): Promise<boolean> {
+    if (optIn !== undefined) return optIn;
+    const did = originalOf(log);
+    if (did === undefined) return true;
+    if (this.carriedImports.has(did)) return false;
+    return !(await this.store.getCarriedImport?.(did));
+  }
+
+  /**
+   * The author source's evidence for `did`, then this store's, as candidates
+   * (P7.8). Without `resolve`, a function source, which may make a request,
+   * is not asked (P7.13).
+   */
+  private async configuredAndStored(did: string, resolve = true): Promise<AuthorDidEvidence[]> {
     const source = this.options.authors;
-    const found = Array.isArray(source) ? source.find((a) => a.did === did) : await source(did);
+    const found = Array.isArray(source) ? source.find((a) => a.did === did) : resolve ? await source(did) : undefined;
     const configured = found ? { ...found, source: found.source ?? ("supplied" as const) } : undefined;
     const kept = await this.store.getAuthorEvidence(did);
     // Kept by this store when it verified it (P7.8): when and where it was first obtained is kept with it.
@@ -665,10 +1180,12 @@ export class OriginalsSDK {
     base: AuthorDidEvidence[],
     run: (authors: AuthorDidEvidence[]) => Promise<OriginalsReport>,
     retrieval?: Retrieval,
+    optIn?: boolean,
   ): Promise<{ report: OriginalsReport; authors: AuthorDidEvidence[] }> {
     let report = await run(base);
     let authors = base;
-    const fetch = this.identityFetcher();
+    // P7.13: no identity retrieval for an Original imported from a carried file, without the caller's opt-in.
+    const fetch = (await this.mayResolve(log, optIn)) ? this.identityFetcher() : undefined;
     if (!fetch) return { report, authors };
     const budget = retrieval ?? new Retrieval(fetch, this.options.retrievalLimits, this.options.archiveLimits, undefined, "identity retrieval");
     const tried = new Set<string>();
@@ -727,7 +1244,7 @@ export class OriginalsSDK {
   /** The evidence a package carries for `log`: as `verify` used it, identity retrieval included. */
   private async packagedIdentities(log: string, report: OriginalsReport): Promise<AuthorDidEvidence[]> {
     const base = await this.authorEvidence(log);
-    const fetch = this.identityFetcher();
+    const fetch = (await this.mayResolve(log)) ? this.identityFetcher() : undefined;
     if (!fetch) return base;
     const budget = new Retrieval(fetch, this.options.retrievalLimits, this.options.archiveLimits, undefined, "identity retrieval");
     let out = base;
@@ -814,13 +1331,30 @@ export class OriginalsSDK {
     return candidate;
   }
 
-  private async storedBytes(log: string, extra?: ReadonlyMap<string, Uint8Array>): Promise<Record<string, Uint8Array>> {
-    const out: Record<string, Uint8Array> = {};
+  /**
+   * The resource bytes to verify a log with: `extra` (new bytes, always
+   * hashed), then what the store holds. Bytes the store checked when it
+   * stored them are passed as `checked`, by size, and not read (P4.3; owner
+   * decision, 9 November 2026); the rest are read and hashed.
+   */
+  private async storedBytes(log: string, extra?: ReadonlyMap<string, Uint8Array>): Promise<{ bytes: Record<string, Uint8Array>; checked: Map<string, number> }> {
+    const bytes: Record<string, Uint8Array> = {};
+    const checked = new Map<string, number>();
     for (const digest of digestsOf(log)) {
-      const bytes = extra?.get(digest) ?? (await this.store.getResource(digest));
-      if (bytes) out[digest] = bytes;
+      const given = extra?.get(digest);
+      if (given) {
+        bytes[digest] = given;
+        continue;
+      }
+      const size = this.store.checkedResource ? await this.store.checkedResource(digest) : undefined;
+      if (size !== undefined) {
+        checked.set(digest, size);
+        continue;
+      }
+      const held = await this.store.getResource(digest);
+      if (held) bytes[digest] = held;
     }
-    return out;
+    return { bytes, checked };
   }
 
   /** What this store retains about a log's Original and author DIDs: retained versionIds and known branches (P7.8). */
@@ -870,23 +1404,79 @@ export class OriginalsSDK {
     return out;
   }
 
-  private async verify(log: string, checkpoint?: string, extra?: ReadonlyMap<string, Uint8Array>, bitcoin?: SatEvidence[]): Promise<OriginalsReport> {
+  /**
+   * The parent Originals this store holds for `log`, nearest first (P5.25):
+   * each one's held log, and its own parent's in turn, within the limit on
+   * nested parents (P14.13). A parent not held ends the chain; verification
+   * then reports the parent evidence missing.
+   */
+  private async heldParents(log: string, supplied: ParentEvidence[] = []): Promise<ParentEvidence[]> {
+    const out: ParentEvidence[] = [...supplied];
+    for (let did = parentDidOf(log); did !== undefined && out.length <= ORIGINALS_LIMITS.parents;) {
+      const known = out.find((p) => p.did === did);
+      let held: string | undefined;
+      try {
+        held = known ? undefined : (await this.store.get(did))?.log;
+      } catch (error) {
+        if (!(error instanceof OriginalsError)) throw error;
+      }
+      if (!known && held === undefined) break;
+      if (!known) out.push({ did, log: held! });
+      const text = known ? (typeof known.log === "string" ? known.log : undefined) : held!;
+      const next = text === undefined ? undefined : parentDidOf(text);
+      if (next === undefined || next === did) break;
+      did = next;
+    }
+    return out;
+  }
+
+  /**
+   * P5.28: verify, then fetch from this store the objects a scope check
+   * needed and lacked, and verify again, until none is newly found. A code
+   * tree's subtrees come to light one level at a time.
+   */
+  private async withObjects(objects: Map<string, Uint8Array>, run: (find: (digest: string) => Uint8Array | undefined) => Promise<OriginalsReport>, supplied?: Readonly<Record<string, Uint8Array>>): Promise<OriginalsReport> {
+    const find = (digest: string) => objects.get(digest) ?? (supplied && Object.prototype.hasOwnProperty.call(supplied, digest) ? supplied[digest] : undefined);
+    let report = await run(find);
+    for (let round = 0; round < 64; round++) {
+      let found = false;
+      for (const digest of report.scopeObjects.missing) {
+        if (objects.has(digest)) continue;
+        const held = await this.store.getResource(digest);
+        const checked = held && (await checkedBytes(held, digest));
+        if (checked) {
+          objects.set(digest, checked);
+          found = true;
+        }
+      }
+      if (!found) break;
+      report = await run(find);
+    }
+    return report;
+  }
+
+  private async verify(log: string, checkpoint?: string, extra?: ReadonlyMap<string, Uint8Array>, bitcoin?: SatEvidence[], optIn?: boolean): Promise<OriginalsReport> {
     const aliases = await this.aliasEvidence(log);
-    const bytes = await this.storedBytes(log, extra);
+    const { bytes, checked } = await this.storedBytes(log, extra);
     const comparisons = await this.comparisons(log);
-    const run = (authors: AuthorDidEvidence[]) =>
+    const parents = await this.heldParents(log);
+    const objects = new Map<string, Uint8Array>();
+    const run = (authors: AuthorDidEvidence[]) => this.withObjects(objects, (find) =>
       verifyOriginal({
         log,
+        ...(parents.length > 0 ? { parents } : {}),
         ...(bitcoin ? { bitcoin } : {}),
         aliases,
         authors,
-        bytes,
+        bytes: (digest: string) => (Object.prototype.hasOwnProperty.call(bytes, digest) ? bytes[digest] : undefined) ?? find(digest),
+        ...(checked.size > 0 ? { checked: (digest: string) => checked.get(digest) } : {}),
         now: this.clock(),
         ...comparisons,
         ...(checkpoint ? { checkpoint } : {}),
-      });
-    const base = await this.authorEvidence(log, [], (comparisons.copies ?? []).flatMap((c) => (typeof c.log === "string" ? [c.log] : [])), comparisons.retained);
-    return (await this.withIdentities(log, base, run)).report;
+      }));
+    const others = [...(comparisons.copies ?? []), ...parents].flatMap((c) => (typeof c.log === "string" ? [c.log] : []));
+    const base = await this.authorEvidence(log, [], others, comparisons.retained, optIn);
+    return (await this.withIdentities(log, base, run, undefined, optIn)).report;
   }
 
   private view(did: string, report: OriginalsReport): OriginalView {
@@ -913,6 +1503,24 @@ export class OriginalsSDK {
   }
 
   /**
+   * The body the author chose for the inscription of the committed entry
+   * `versionId` when it was committed (P9.18, P9.30): `"full"` when it was
+   * committed with `body: "full"`, so it names no preview and its inscription
+   * carries the full version; undefined when no choice was made, and its
+   * inscription carries the preview it names, or no body. The Bitcoin writer
+   * inscribes this body by default and refuses another (BODY_CHOICE_CONFLICT).
+   * Kept by the store when it implements `putBodyChoice`, otherwise by this
+   * instance only.
+   */
+  async chosenBody(did: string, versionId: string): Promise<"full" | undefined> {
+    if (this.bodyChoices.has(`${did} ${versionId}`)) return "full";
+    return (await this.store.getBodyChoice?.(did, versionId)) === "full" ? "full" : undefined;
+  }
+
+  /** Body choices committed through this instance, `${did} ${versionId}` (see `chosenBody`). */
+  private readonly bodyChoices = new Set<string>();
+
+  /**
    * The stored bytes of a resource version, by digest, only when they match it
    * (P4.3); otherwise undefined. The Bitcoin writer inscribes them as the body
    * of the inscription whose last entry names that version (P9.17;
@@ -920,7 +1528,8 @@ export class OriginalsSDK {
    */
   async resourceBytes(digest: string): Promise<Uint8Array | undefined> {
     const data = await this.store.getResource(digest);
-    return data && resourceDigest(data) === digest ? data : undefined;
+    // The checked copy: the bytes returned are the ones whose digest matched (P4.3).
+    return data ? checkedBytes(data, digest) : undefined;
   }
 
   /**
@@ -928,10 +1537,22 @@ export class OriginalsSDK {
    * checkpoint (P3.2). For an anchored Original, pass what an adapter read
    * from the anchoring sat (`satEvidence`): Bitcoin then decides the log from
    * the anchor on, and without it the result is unverified (P9.12, P9.13).
+   * For an Original first stored by importing a carried file, no resolver
+   * request is made unless `resolveSigners` is true: the import was no
+   * opt-in to resolve (P7.13).
    */
-  async get(did: string, options: { checkpoint?: string; bitcoin?: SatEvidence[] } = {}): Promise<OriginalView> {
+  async get(did: string, options: { checkpoint?: string; bitcoin?: SatEvidence[]; resolveSigners?: boolean } = {}): Promise<OriginalView> {
+    return this.read(did, options, options.resolveSigners === true ? true : undefined);
+  }
+
+  /**
+   * `get`, with `resolve` deciding resolver requests (P7.13): true, the caller opted in for this
+   * read; false, none at all (an import of a carried file without the caller's opt-in); undefined,
+   * as `mayResolve` decides for the Original.
+   */
+  private async read(did: string, options: { checkpoint?: string; bitcoin?: SatEvidence[] }, resolve?: boolean): Promise<OriginalView> {
     const log = await this.stored(did);
-    const report = await this.verify(log, options.checkpoint, undefined, options.bitcoin);
+    const report = await this.verify(log, options.checkpoint, undefined, options.bitcoin, resolve);
     await this.retain(report);
     if (options.checkpoint && report.checkpoint !== options.checkpoint) {
       sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `${options.checkpoint} is not a verified checkpoint of ${did}`, { report });
@@ -947,28 +1568,42 @@ export class OriginalsSDK {
   }
 
   async prepareCreate(input: CreateInput): Promise<Draft> {
-    exactKeys(input, ["name", "metadata", "resource", "author", "signer", "editors"], "create input");
+    exactKeys(input, ["name", "metadata", "resource", "author", "authors", "signer", "signers", "editors", "parent"], "create input");
+    const set = signerSetOf(input);
     const bytes = new Map<string, Uint8Array>();
     const r = input.resource;
     if (typeof r !== "object" || r === null) sdkError("invalid-evidence", "INPUT_INVALID", "an Original has exactly one resource: give `resource` (P4.1)");
     exactKeys(r, ["mediaType", "bytes"], "resource");
     if (!(r.bytes instanceof Uint8Array)) sdkError("invalid-evidence", "INPUT_INVALID", "resource.bytes must be a Uint8Array");
-    const digest = resourceDigest(r.bytes);
-    bytes.set(digest, r.bytes.slice());
-    const resource: ResourceDescriptor = { mediaType: r.mediaType, size: r.bytes.length, digest };
+    // Hashed now, synchronously, as before (like `prepareEdit`): the input is read exactly as it
+    // was, once per field and before anything is awaited, and the entry is built from it directly.
+    // Read through its internal slots (`bytesView`): the bytes hashed, kept and sized are one view.
+    const view = bytesView(r.bytes)!;
+    const digest = resourceDigest(view);
+    bytes.set(digest, copyBytes(view, r.bytes));
+    // `resource.bytes` is read as often and in the order as before (instanceof, digest, copy, then
+    // mediaType, then size): a getter on the resource sees what it saw. The size is the view's, so
+    // hashed, sized and kept agree.
+    const resource: ResourceDescriptor = { mediaType: r.mediaType, size: (void r.bytes, view.length), digest };
     const entry = prepareCreateOriginal({
-      versionTime: this.versionTime(), name: input.name, ...(input.metadata !== undefined ? { metadata: input.metadata } : {}), resource, author: input.author,
+      versionTime: this.versionTime(), name: input.name, ...(input.metadata !== undefined ? { metadata: input.metadata } : {}), resource,
+      author: set ? set.author : input.author!, ...(set ? { authors: set.authors } : {}),
       ...(input.editors !== undefined ? { editors: input.editors } : {}),
+      ...(input.parent !== undefined ? { parent: input.parent } : {}),
     });
     const summary = summarize(entry);
-    return Promise.resolve({ kind: "draft", signed: false, original: entry.state.id as string, parent: null, entry, summary, display: describeEntry(summary), bytes });
+    return Promise.resolve({ kind: "draft", signed: false, original: entry.state.id as string, parent: null, entry, summary, display: describeEntry(summary), bytes, proofs: [] });
   }
 
-  /** Create an Original, or return an unsigned draft when no signer is given. */
-  async create(input: CreateInput & { signer?: OriginalsSigner }): Promise<{ kind: "draft"; draft: Draft } | { kind: "original"; original: OriginalView }> {
+  /**
+   * Create an Original, or return an unsigned draft when no signer is given.
+   * A set Original's genesis needs every member's signer (P5.19).
+   */
+  async create(input: CreateInput & SignersInput): Promise<{ kind: "draft"; draft: Draft } | { kind: "original"; original: OriginalView }> {
     const draft = await this.prepareCreate(input);
-    if (!input.signer) return { kind: "draft", draft };
-    return { kind: "original", original: (await this.commit(draft, input.signer)).original };
+    const signers = signersOf(input);
+    if (!signers) return { kind: "draft", draft };
+    return { kind: "original", original: (await this.commit(draft, signers)).original };
   }
 
   private async parentOf(did: string, parent: string): Promise<{ log: string; head: LogEntry; view: OriginalView }> {
@@ -983,9 +1618,51 @@ export class OriginalsSDK {
     return { log, head: parseJson(all[all.length - 1]) as unknown as LogEntry, view };
   }
 
+  /**
+   * P5.24: the pin an edit of a child Original names, and for an editor the
+   * grant it inherits there. Given, the pin is used as is (the verifier
+   * refuses one that goes backwards). Omitted, it advances to the newest
+   * version of the parent this store holds, when that log holds the current
+   * pin; otherwise it stays. An editor's inherited grant is the one the
+   * parent's state at the pin holds for it, unless the parent is deactivated
+   * there (P5.25).
+   */
+  private async pinFor(head: LogEntry, given: string | undefined, editor: EditorRef | undefined): Promise<{ pin?: string; inherited?: EditorGrant }> {
+    const parent = (head.state as unknown as EntryState).asset.parent;
+    if (given !== undefined && typeof given !== "string") sdkError("invalid-evidence", "INPUT_INVALID", "pin is a versionId of the parent Original's log (P5.24)");
+    if (!parent) {
+      if (given !== undefined) sdkError("invalid-evidence", "STATE_PARENT", "only an Original that names a parent pins a version of it (P5.24)");
+      return {};
+    }
+    let held: string | undefined;
+    try {
+      held = (await this.store.get(parent.did))?.log;
+    } catch (error) {
+      if (!(error instanceof OriginalsError)) throw error;
+    }
+    const ids = held ? versionIds(held) : [];
+    const pin = given ?? (ids.includes(parent.versionId) ? ids[ids.length - 1] : parent.versionId);
+    // Refused before anyone signs, as the verifier would (P5.24).
+    if (ids.includes(pin) && ids.includes(parent.versionId) && ids.indexOf(pin) < ids.indexOf(parent.versionId)) {
+      sdkError("invalid-evidence", "PARENT_PIN_BACKWARDS", `the pin ${pin} is older than the current pin ${parent.versionId} (P5.24)`);
+    }
+    if (!editor || !held) return pin !== parent.versionId ? { pin } : {};
+    const at = ids.indexOf(pin);
+    const state = at >= 0 ? (parseJson(lines(held)[at]) as unknown as LogEntry).state as unknown as EntryState : undefined;
+    const grant = state && state.asset.status !== "deactivated" ? state.asset.editors?.find((g) => g.did === editor.did) : undefined;
+    return { ...(pin !== parent.versionId ? { pin } : {}), ...(grant ? { inherited: grant } : {}) };
+  }
+
   async prepareEdit(did: string, input: EditInput): Promise<Draft> {
-    exactKeys(input, ["parent", "name", "metadata", "resource", "author", "editor", "editors", "signer"], "edit input");
-    return this.prepareUpdate(did, input);
+    exactKeys(input, ["parent", "name", "metadata", "resource", "author", "authors", "editor", "editors", "signer", "signers", "body", "preview", "pin", "uncheckedScope"], "edit input");
+    if (input.uncheckedScope !== undefined && input.uncheckedScope !== "refuse" && input.uncheckedScope !== "allow") {
+      sdkError("invalid-evidence", "INPUT_INVALID", "uncheckedScope is \"refuse\" or \"allow\" (P5.28)");
+    }
+    const draft = await this.prepareUpdate(did, input);
+    const withChoice: Draft = input.uncheckedScope !== undefined ? { ...draft, uncheckedScope: input.uncheckedScope } : draft;
+    // Refused now, before any signer is involved (P5.28); sign and cosign check again.
+    if (input.editor !== undefined) await this.checkScopeBeforeSigning(withChoice, await this.signingContext(withChoice));
+    return withChoice;
   }
 
   private async prepareUpdate(did: string, input: EditInput, aliases?: string[]): Promise<Draft> {
@@ -1002,39 +1679,160 @@ export class OriginalsSDK {
       if (r.expectedDigest !== undefined && current.digest !== r.expectedDigest) {
         sdkError("stale-parent", "STALE_DIGEST", `the resource is at ${current.digest}, not ${r.expectedDigest}`);
       }
-      const digest = resourceDigest(r.bytes);
-      bytes.set(digest, r.bytes.slice());
-      resource = { mediaType: r.mediaType ?? current.mediaType, size: r.bytes.length, digest };
+      // Hashed now, synchronously, as before: the entry keeps the caller's objects (metadata, author,
+      // editors), so it is built before anything is awaited. One version's digest costs little.
+      // Read through its internal slots (`bytesView`): the bytes hashed, kept and sized are one view.
+      const read = bytesView(r.bytes)!;
+      const digest = resourceDigest(read);
+      bytes.set(digest, copyBytes(read, r.bytes));
+      // Read as often and in the order as before (instanceof, digest, copy, mediaType, size); the size is the view's.
+      resource = { mediaType: r.mediaType ?? current.mediaType, size: (void r.bytes, read.length), digest };
     }
-    const entry = prepareUpdateOriginal(head, {
+    const { pin, inherited } = await this.pinFor(head, input.pin, input.editor);
+    const built = prepareUpdateOriginal(head, {
       versionTime: this.versionTime(head.versionTime),
+      ...(pin !== undefined ? { pin } : {}),
+      ...(inherited !== undefined ? { inherited } : {}),
       ...(input.name !== undefined ? { name: input.name } : {}),
       ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
       ...(resource !== undefined ? { resource } : {}),
       ...(input.author !== undefined ? { author: input.author } : {}),
       ...(input.editor !== undefined ? { editor: input.editor } : {}),
       ...(input.editors !== undefined ? { editors: input.editors } : {}),
+      ...(input.authors !== undefined ? { authors: input.authors } : {}),
       ...(aliases ? { aliases } : {}),
     });
-    const summary = summarize(entry, head.state as unknown as EntryState);
-    return { kind: "draft", signed: false, original: did, parent: input.parent, entry, summary, display: describeEntry(summary), bytes };
+    // Read once, now, before anything is awaited: the entry holds the caller's objects (C12-02).
+    const entry = parseJson(JSON.stringify(built)) as unknown as UnsignedEntry;
+    const parentState = head.state as unknown as EntryState;
+    const choice: PreviewChoice = { ...(input.body !== undefined ? { body: input.body } : {}), ...(input.preview !== undefined ? { preview: input.preview } : {}) };
+    const chosen = await this.previewEntry(head, entry, bytes, choice, input.editor !== undefined, inherited);
+    const summary = summarize(chosen.entry, parentState);
+    return { kind: "draft", signed: false, original: did, parent: input.parent, entry: chosen.entry, summary, display: describeEntry(summary), bytes, ...(chosen.report ? { preview: chosen.report } : {}), proofs: [] };
   }
 
-  async edit(did: string, input: EditInput & { signer: OriginalsSigner }): Promise<CommitResult> {
-    return this.commit(await this.prepareEdit(did, input), input.signer);
+  /**
+   * P9.30: the preview an entry prepared for Bitcoin names. `entry` was built
+   * with the builder's default (the parent's preview for the same version,
+   * none for a new one) and copied before anything was awaited; it is rebuilt
+   * from that copy with the preview chosen. An entry not prepared for Bitcoin
+   * names none, and a choice for it is refused.
+   */
+  private async previewEntry(head: LogEntry, entry: UnsignedEntry, bytes: Map<string, Uint8Array>, choice: PreviewChoice, editor: boolean, inherited?: EditorGrant): Promise<{ entry: UnsignedEntry; report?: PreviewReport }> {
+    const parent = (head.state as unknown as EntryState).asset;
+    const next = (entry.state as unknown as EntryState).asset;
+    if (!next.aliases.some((a) => a.startsWith("did:btco:"))) {
+      if (choice.body !== undefined || choice.preview !== undefined) {
+        sdkError("invalid-evidence", "PREVIEW_NOT_FOR_BITCOIN", "previews are made only for entries prepared for Bitcoin, from the anchoring entry on: anchor the Original first (P9.30)");
+      }
+      return { entry };
+    }
+    const snapshot = entry;
+    const plan = await this.planPreview(parent, next, bytes, choice, editor);
+    if (plan.preview === undefined) return { entry, report: plan.report };
+    if (plan.bytes) bytes.set(plan.preview!.digest, plan.bytes);
+    const s = snapshot.state as unknown as EntryState;
+    const rebuilt = s.operation === "deactivate"
+      ? prepareDeactivateOriginal(head, { versionTime: snapshot.versionTime, author: s.author, preview: null })
+      : prepareUpdateOriginal(head, {
+          versionTime: snapshot.versionTime, name: s.asset.name, metadata: s.asset.metadata ?? null, resource: s.asset.resource,
+          ...(s.editor ? { editor: s.editor, ...(inherited ? { inherited } : {}) } : { author: s.author, aliases: s.asset.aliases, editors: s.asset.editors ?? null, ...(s.asset.authors ? { authors: s.asset.authors } : {}) }),
+          ...(s.asset.parent ? { pin: s.asset.parent.versionId } : {}),
+          preview: plan.preview,
+        });
+    return { entry: rebuilt, report: plan.report };
   }
 
-  /** Only the author deactivates (P5.16, P6.5). */
-  async prepareDeactivate(did: string, input: { parent: string; author: AuthorRef }): Promise<Draft> {
-    exactKeys(input, ["parent", "author", "signer"], "deactivate input");
+  /**
+   * Decide the preview of an entry prepared for Bitcoin (P9.30). `preview`
+   * undefined keeps the builder's default; null names none; a descriptor names
+   * that one, its bytes in `bytes`.
+   */
+  private async planPreview(parent: AssetState, next: AssetState, newBytes: ReadonlyMap<string, Uint8Array>, choice: PreviewChoice, editor: boolean): Promise<{ preview?: PreviewDescriptor | null; bytes?: Uint8Array; report: PreviewReport }> {
+    const body = choice.body ?? "preview";
+    if (body !== "preview" && body !== "full") sdkError("invalid-evidence", "INPUT_INVALID", "body is \"preview\" or \"full\" (P9.30)");
+    const supplied = choice.preview;
+    if (supplied !== undefined) {
+      if (typeof supplied !== "object" || supplied === null || !(supplied.bytes instanceof Uint8Array) || typeof supplied.mediaType !== "string") {
+        sdkError("invalid-evidence", "INPUT_INVALID", "preview is {bytes: Uint8Array, mediaType} (P9.30)");
+      }
+      exactKeys(supplied, ["bytes", "mediaType"], "preview");
+    }
+    const anchoring = !parent.aliases.some((a) => a.startsWith("did:btco:"));
+    const newVersion = parent.resource.digest !== next.resource.digest;
+    const what = next.resource.mediaType;
+    if (!newVersion && !anchoring) {
+      // The same version: its parent's preview, or none; never a new one (P9.30).
+      if (supplied) sdkError("invalid-evidence", "PREVIEW_NEEDS_NEW_VERSION", "a new preview goes only with a new version of the resource, or with the anchoring entry (P9.30)");
+      if (body === "full") {
+        if (parent.preview && editor) sdkError("outside-grant", "EDITOR_OUTSIDE_GRANT", "an editor entry that does not change the resource carries its parent's preview unchanged (P5.16, P9.30)");
+        return {
+          ...(parent.preview ? { preview: null } : {}),
+          report: { status: "none", body: "full", reason: "full-version-chosen", message: `No preview is named${parent.preview ? ", removing the parent's until the version next changes" : ""}: its inscription carries the full version, the choice kept with the entry (P9.30).` },
+        };
+      }
+      return parent.preview
+        ? { report: { status: "kept", body: "preview", descriptor: parent.preview, message: `The entry keeps its parent's preview (${parent.preview.mediaType}, ${parent.preview.size} bytes); the inscription carries it again (P9.30).` } }
+        : { report: { status: "none", body: "none", reason: "parent-named-none", message: "Its parent names no preview, so neither does this entry: the inscription has no body unless the full version is chosen when inscribing (P9.30)." } };
+    }
+    if (body === "full") {
+      if (supplied) sdkError("invalid-evidence", "INPUT_INVALID", "a preview and body \"full\" exclude each other: with the full version the entry names no preview (P9.30)");
+      return { preview: null, report: { status: "none", body: "full", reason: "full-version-chosen", message: "No preview is named: its inscription carries the full version, the choice kept with the entry (P9.30)." } };
+    }
+    const none = (reason: NonNullable<PreviewReport["reason"]>, message: string) => ({ preview: null, report: { status: "none" as const, body: "none" as const, reason, message } });
+    const avoid = newVersion && parent.preview ? [parent.preview.digest] : [];
+    if (isImageMediaType(what)) {
+      if (supplied) sdkError("invalid-evidence", "PREVIEW_OF_IMAGE_SUPPLIED", `the writer generates the preview of an ${what} version as WebP; the author does not supply it (P9.30)`);
+      const version = newBytes.get(next.resource.digest) ?? (await this.resourceBytes(next.resource.digest));
+      if (!version) return none("version-bytes-missing", `This SDK does not hold the bytes of the ${what} version, so it cannot make its preview: no preview is named, and the inscription has no body unless the full version is chosen (P9.30).`);
+      const { generateImagePreview } = await import("./preview.js");
+      const made = await generateImagePreview(version, what, { avoid });
+      if (made.status === "failed") return none(made.failure.reason, `No preview could be made for this ${what} version: ${made.failure.message}. The inscription has no body unless the full version is chosen.`);
+      const p = made.preview;
+      return {
+        preview: p.descriptor, bytes: p.bytes,
+        report: {
+          status: "generated", body: "preview", descriptor: p.descriptor, generated: { width: p.width, height: p.height, quality: p.quality, source: p.source },
+          message: `A ${p.width}×${p.height} WebP preview (${p.bytes.length} bytes) of the ${what} version is named; the inscription carries it, not the full version (P9.30).`,
+        },
+      };
+    }
+    if (supplied) {
+      const bytes = copyBytes(bytesView(supplied.bytes)!, supplied.bytes);
+      if (bytes.length < 1) sdkError("invalid-evidence", "PREVIEW_EMPTY", "a preview is at least 1 byte (P9.30)");
+      if (bytes.length > ORIGINALS_LIMITS.previewBytes) sdkError("limit-exceeded", "PREVIEW_TOO_LARGE", `a preview is at most ${ORIGINALS_LIMITS.previewBytes} bytes; this one is ${bytes.length} (P9.30, P14.13)`);
+      const descriptor: PreviewDescriptor = { mediaType: supplied.mediaType, size: bytes.length, digest: resourceDigest(bytes) };
+      if (avoid.includes(descriptor.digest) && parent.preview?.mediaType === descriptor.mediaType) {
+        sdkError("invalid-evidence", "PREVIEW_REUSED", "an entry with a new version names a preview made for it, never its parent's unchanged (P9.30)");
+      }
+      return { preview: descriptor, bytes, report: { status: "supplied", body: "preview", descriptor, message: `The author's ${descriptor.mediaType} preview (${bytes.length} bytes) is named; the inscription carries it, not the full version (P9.30).` } };
+    }
+    return none("not-an-image", `No preview was supplied for this ${what} version, which is not an image: the inscription has no body unless the full version is chosen (P9.30).`);
+  }
+
+  /** Edit and commit. A set Original's author entry takes one signer per signer reference (P5.19). */
+  async edit(did: string, input: EditInput & SignersInput): Promise<CommitResult> {
+    return this.commit(await this.prepareEdit(did, input), signersOf(input) as OriginalsSigner);
+  }
+
+  /**
+   * Only the author, or a threshold of a set Original's members, deactivates
+   * (P5.16, P6.5). For an anchored Original the deactivation keeps
+   * its parent's preview, or with `body: "full"` names none (P9.30).
+   */
+  async prepareDeactivate(did: string, input: { parent: string; author: AuthorRef | AuthorRef[]; body?: PreviewChoice["body"] }): Promise<Draft> {
+    exactKeys(input, ["parent", "author", "signer", "signers", "body"], "deactivate input");
     const { head } = await this.parentOf(did, input.parent);
-    const entry = prepareDeactivateOriginal(head, { versionTime: this.versionTime(head.versionTime), author: input.author });
+    const bytes = new Map<string, Uint8Array>();
+    // Read once, now, before anything is awaited (C12-02).
+    const built = parseJson(JSON.stringify(prepareDeactivateOriginal(head, { versionTime: this.versionTime(head.versionTime), author: input.author }))) as unknown as UnsignedEntry;
+    const { entry, report } = await this.previewEntry(head, built, bytes, input.body !== undefined ? { body: input.body } : {}, false);
     const summary = summarize(entry, head.state as unknown as EntryState);
-    return { kind: "draft", signed: false, original: did, parent: input.parent, entry, summary, display: describeEntry(summary), bytes: new Map() };
+    return { kind: "draft", signed: false, original: did, parent: input.parent, entry, summary, display: describeEntry(summary), bytes, ...(report ? { preview: report } : {}), proofs: [] };
   }
 
-  async deactivate(did: string, input: { parent: string; author: AuthorRef; signer: OriginalsSigner }): Promise<CommitResult> {
-    return this.commit(await this.prepareDeactivate(did, input), input.signer);
+  async deactivate(did: string, input: { parent: string; author: AuthorRef | AuthorRef[]; body?: PreviewChoice["body"] } & SignersInput): Promise<CommitResult> {
+    return this.commit(await this.prepareDeactivate(did, input), signersOf(input) as OriginalsSigner);
   }
 
   /**
@@ -1042,16 +1840,16 @@ export class OriginalsSDK {
    * must already point back to this Original, and it is kept with the store's
    * DID evidence so later reads confirm it.
    */
-  async publish(did: string, input: { parent: string; author: AuthorRef; signer: OriginalsSigner; alias: AliasEvidence }): Promise<CommitResult> {
-    exactKeys(input, ["parent", "author", "signer", "alias"], "publish input");
+  async publish(did: string, input: { parent: string; author: AuthorRef | AuthorRef[]; alias: AliasEvidence } & SignersInput): Promise<CommitResult> {
+    exactKeys(input, ["parent", "author", "signer", "signers", "alias"], "publish input");
     const check = await checkAlias(did, input.alias, input.alias.did, this.clock());
     if (check.status !== "confirmed") {
       sdkError("invalid-evidence", "ALIAS_NOT_CONFIRMED", `${input.alias.did} does not point to ${did}: ${check.reason ?? check.message ?? check.status}`);
     }
     const draft = await this.prepareUpdate(did, { parent: input.parent, author: input.author }, [input.alias.did]);
-    assertHostable(await this.stored(did));
+    assertHostable(await this.stored(did), this.options.hostedResourceLimit);
     await this.store.putAuthorEvidence(input.alias);
-    return this.commit(draft, input.signer);
+    return this.commit(draft, signersOf(input) as OriginalsSigner);
   }
 
   /**
@@ -1064,19 +1862,22 @@ export class OriginalsSDK {
    * version together would exceed 350,000 bytes is refused before anything
    * is committed (ANCHORING_LOG_TOO_LARGE, P9.17; originals-spec #53).
    */
-  async anchor(did: string, input: { parent: string; author: AuthorRef; signer: OriginalsSigner; sat: string }): Promise<CommitResult> {
-    exactKeys(input, ["parent", "author", "signer", "sat"], "anchor input");
+  async anchor(did: string, input: { parent: string; author: AuthorRef | AuthorRef[]; sat: string } & PreviewChoice & SignersInput): Promise<CommitResult> {
+    exactKeys(input, ["parent", "author", "signer", "signers", "sat", "body", "preview"], "anchor input");
     parseBtcoAlias(input.sat);
     const aliases = (await this.get(did)).state.aliases;
     if (aliases.some((a) => a.startsWith("did:btco:"))) sdkError("invalid-evidence", "ALREADY_ANCHORED", `${did} is already anchored (P9.10)`);
-    const draft = await this.prepareUpdate(did, { parent: input.parent, author: input.author }, [...aliases, input.sat]);
+    const draft = await this.prepareUpdate(did, {
+      parent: input.parent, author: input.author, ...(input.body !== undefined ? { body: input.body } : {}), ...(input.preview !== undefined ? { preview: input.preview } : {}),
+    }, [...aliases, input.sat]);
     // The anchoring inscription carries the whole log through the anchoring entry as metadata and
-    // the current version as its body, so together they must fit: refuse before committing (P9.17).
-    const candidate = await this.sign(draft, input.signer);
+    // the body the entry sets: its preview, or the full version when chosen, or none. Together they
+    // must fit: refuse before committing (P9.17).
+    const candidate = await this.sign(draft, signersOf(input) as OriginalsSigner);
     const carried = [...lines(await this.stored(did)), candidate.line];
-    const size = inscriptionMetadata(carried).length + (candidate.entry.state as unknown as EntryState).asset.resource.size;
+    const size = inscriptionMetadata(carried).length + plannedBody(candidate.entry, draft.preview);
     if (size > ORIGINALS_INSCRIPTION_MAX_BYTES) {
-      sdkError("limit-exceeded", "ANCHORING_LOG_TOO_LARGE", `the log of ${did} through the anchoring entry and its current version would be ${size} bytes; an inscription holds at most ${ORIGINALS_INSCRIPTION_MAX_BYTES} (P9.17)`, { size, limit: ORIGINALS_INSCRIPTION_MAX_BYTES });
+      sdkError("limit-exceeded", "ANCHORING_LOG_TOO_LARGE", `the log of ${did} through the anchoring entry and the body it inscribes would be ${size} bytes; an inscription holds at most ${ORIGINALS_INSCRIPTION_MAX_BYTES} (P9.17)`, { size, limit: ORIGINALS_INSCRIPTION_MAX_BYTES });
     }
     return this.commitCandidate(candidate);
   }
@@ -1099,46 +1900,174 @@ export class OriginalsSDK {
     }
   }
 
-  /**
-   * Sign a draft and verify the whole resulting history against its exact
-   * parent, without committing anything (P6.1, P6.4). The result is a
-   * candidate for `submit` to a shared host, or for `commit` locally.
-   */
-  async sign(draft: Draft, signer: OriginalsSigner): Promise<SignedCandidate> {
-    this.requireSigner(signer, draft.original);
-    await this.notRefused(draft.original, draft.entry.versionId);
+  /** The stored log a draft extends, its parent entry for the signer (P5.11), and whether that is after anchoring. */
+  private async signingContext(draft: Draft): Promise<SigningContext> {
     const stored = (await this.store.get(draft.original))?.log ?? "";
     const head = headOf(stored);
     if (head !== draft.parent) throw staleHead(draft.original, draft.parent, head);
-
-    const proofOptions = { type: "DataIntegrityProof" as const, cryptosuite: signer.cryptosuite, verificationMethod: signer.verificationMethod, proofPurpose: "assertionMethod" };
     // The parent entry, so the signer can tell what this entry changes (P5.11).
     const storedLines = lines(stored);
     const parentEntry = storedLines.length > 0 ? (parseJson(storedLines[storedLines.length - 1]) as unknown as UnsignedEntry) : undefined;
     const predecessor = storedLines.length > 1 ? (parseJson(storedLines[storedLines.length - 2]) as { versionId: string }).versionId : undefined;
-    // P9.17 (originals-spec #53): after the anchoring entry each entry is published in an inscription
-    // of its own, its metadata and the resource version it names together at most 350,000 bytes.
-    // One that could never be inscribed would block every later publication, so it is not signed into history.
-    // Checked first with the shortest proof a 64-byte signature encodes to (P5.12), so an author is never
-    // asked to sign an entry that is refused anyway; checked again on the signed entry below.
     const afterAnchor = ((parentEntry?.state as unknown as EntryState | undefined)?.asset?.aliases ?? []).some((a) => a.startsWith("did:btco:"));
-    const checkInscribable = (e: LogEntry) => {
-      const size = inscriptionMetadata([JSON.stringify(e)]).length + (e.state as unknown as EntryState).asset.resource.size;
-      if (size > ORIGINALS_INSCRIPTION_MAX_BYTES) {
-        sdkError("limit-exceeded", "INSCRIPTION_TOO_LARGE", `entry ${e.versionId} and the resource version it names would be ${size} bytes; an inscription holds at most ${ORIGINALS_INSCRIPTION_MAX_BYTES} (P9.17)`, { size, limit: ORIGINALS_INSCRIPTION_MAX_BYTES });
+    return { stored, parentEntry, predecessor, afterAnchor };
+  }
+
+  /**
+   * The size checks before anyone is asked to sign (P14.13, P9.17), with the shortest proof a
+   * 64-byte signature encodes to (P5.12) for every signer the entry names: an entry refused anyway
+   * is never signed. `known` gives the proofs and proof options already settled.
+   */
+  private checkSizeBeforeSigning(draft: Draft, context: SigningContext, known: Array<{ type: "DataIntegrityProof"; cryptosuite: string; verificationMethod: string; proofPurpose: string; proofValue?: string }>): void {
+    const shortest: LogEntry = { ...draft.entry, proof: known.map((p): DataIntegrityProof => ({ ...p, proofValue: p.proofValue ?? multibaseEncode(new Uint8Array(64)) })) };
+    const size = utf8Length(canonicalize(shortest as unknown as JsonObject));
+    if (size > ORIGINALS_LIMITS.entryBytes) {
+      sdkError("limit-exceeded", "ENTRY_TOO_LARGE", `entry ${draft.entry.versionId} would be at least ${size} bytes as its JCS form; an entry holds at most ${ORIGINALS_LIMITS.entryBytes} (P14.13)`, { size, limit: ORIGINALS_LIMITS.entryBytes });
+    }
+    if (context.afterAnchor) checkInscribable(shortest, draft.preview);
+  }
+
+  /**
+   * P5.28, before anyone is asked to sign: an editor entry that changes the
+   * resource's digest, relying on a scoped grant, must stay within the scope.
+   * The grant is chosen as the verifier chooses it (P5.24): a direct grant
+   * allowing the change first, then the grant inherited at the pin; a grant
+   * without a scope, or an entry keeping the digest, needs no check. Bytes
+   * come from the draft and this store, read until no more are found (a code
+   * tree's subtrees come to light a level at a time). Outside: refused,
+   * naming the paths or operations. Unchecked: refused unless the draft
+   * allows it. Undefined when no check was needed.
+   */
+  private async checkScopeBeforeSigning(draft: Draft, context: SigningContext): Promise<ScopeCheckResult | undefined> {
+    const state = draft.entry.state as unknown as EntryState;
+    const parent = context.parentEntry?.state as unknown as EntryState | undefined;
+    if (!state.editor || !parent || state.asset.resource.digest === parent.asset.resource.digest) return undefined;
+    const editor = state.editor.did;
+    const uses: Array<{ source: "direct" | "inherited"; grant: EditorGrant }> = [];
+    const direct = parent.asset.editors?.find((g) => g.did === editor);
+    if (direct && outsideGrant(direct, state.asset, parent.asset) === null) uses.push({ source: "direct", grant: direct });
+    const pinned = state.asset.parent;
+    if (pinned) {
+      let held: string | undefined;
+      try {
+        held = (await this.store.get(pinned.did))?.log;
+      } catch (error) {
+        if (!(error instanceof OriginalsError)) throw error;
       }
+      const at = held ? versionIds(held).indexOf(pinned.versionId) : -1;
+      const pinState = at >= 0 ? ((parseJson(lines(held!)[at]) as unknown as LogEntry).state as unknown as EntryState) : undefined;
+      const inherited = pinState && pinState.asset.status !== "deactivated" ? pinState.asset.editors?.find((g) => g.did === editor) : undefined;
+      if (inherited && outsideGrant(inherited, state.asset, parent.asset) === null) uses.push({ source: "inherited", grant: inherited });
+    }
+    if (uses.length === 0 || uses.some((u) => !u.grant.scope)) return undefined;
+    const objects = new Map<string, Uint8Array>(draft.bytes);
+    const lookup = (digest: string) => objects.get(digest);
+    const fetchMissing = async (digests: readonly string[]): Promise<boolean> => {
+      let found = false;
+      for (const digest of digests) {
+        if (objects.has(digest)) continue;
+        const data = await this.store.getResource(digest);
+        const checked = data && (await checkedBytes(data, digest));
+        if (checked) {
+          objects.set(digest, checked);
+          found = true;
+        }
+      }
+      return found;
     };
-    if (afterAnchor) checkInscribable({ ...draft.entry, proof: [{ ...proofOptions, proofValue: multibaseEncode(new Uint8Array(64)) }] });
+    let unchecked: { use: (typeof uses)[number]; result: Extract<ScopeCheck, { status: "unchecked" }> } | undefined;
+    let outside: { use: (typeof uses)[number]; result: Extract<ScopeCheck, { status: "outside" }> } | undefined;
+    for (const use of uses) {
+      const scope = use.grant.scope!;
+      let result = checkScopeChange(scope, parent.asset.resource, state.asset.resource, lookup, DEFAULT_SCOPE_VIEWS);
+      for (let round = 0; round < 64 && result.status === "unchecked" && result.reason === "missing-bytes"; round++) {
+        if (!(await fetchMissing(result.missing ?? []))) break;
+        result = checkScopeChange(scope, parent.asset.resource, state.asset.resource, lookup, DEFAULT_SCOPE_VIEWS);
+      }
+      if (result.status === "checked") return { status: "checked", type: scope.type, source: use.source };
+      if (result.status === "unchecked") unchecked ??= { use, result };
+      else outside ??= { use, result };
+    }
+    if (unchecked) {
+      const { use, result } = unchecked;
+      if (draft.uncheckedScope === "allow") {
+        return { status: "unchecked", type: result.type, source: use.source, reason: result.reason, ...(result.missing ? { missing: result.missing } : {}) };
+      }
+      sdkError("incomplete-evidence", "SCOPE_UNCHECKED", `${editor}'s ${result.type} scope cannot be checked before signing: ${result.message}; nothing was signed (P5.28). Pass uncheckedScope: "allow" to sign it anyway`, {
+        type: result.type, reason: result.reason, missing: result.missing ?? [], source: use.source,
+      });
+    }
+    const { use, result } = outside!;
+    sdkError("outside-grant", "SCOPE_OUTSIDE", `${editor}'s ${result.type} scope does not allow ${result.outside.join(", ")}; nothing was signed (P5.28, P5.29)`, { type: result.type, outside: result.outside, source: use.source });
+  }
+
+  /** Ask one signer for its signature over the draft's entry, showing it the entry as itself (P5.11). */
+  private async requestProof(draft: Draft, signer: OriginalsSigner, context: SigningContext, summary: EntrySummary, display: string): Promise<DataIntegrityProof> {
+    const proofOptions = { type: "DataIntegrityProof" as const, cryptosuite: signer.cryptosuite, verificationMethod: signer.verificationMethod, proofPurpose: "assertionMethod" };
     const signature = await signer.sign({
-      entry: draft.entry, proofOptions, summary: draft.summary, display: draft.display ?? describeEntry(draft.summary),
-      ...(parentEntry ? { parent: { entry: parentEntry, ...(predecessor ? { predecessor } : {}) } } : {}),
+      entry: draft.entry, proofOptions, summary, display,
+      ...(context.parentEntry ? { parent: { entry: context.parentEntry, ...(context.predecessor ? { predecessor: context.predecessor } : {}) } } : {}),
     });
-    const entry: LogEntry = { ...draft.entry, proof: [{ ...proofOptions, proofValue: multibaseEncode(signature) }] };
-    const candidate = stored + serializeLog([entry]);
-    if (afterAnchor) checkInscribable(entry);
+    return { ...proofOptions, proofValue: multibaseEncode(signature) };
+  }
+
+  /** The summary and display for one signer of a draft: the draft's own when it names one signer. */
+  private shownTo(draft: Draft, signer: OriginalsSigner, context: SigningContext): { summary: EntrySummary; display: string } {
+    if (namedSigners(draft.entry).length === 1) return { summary: draft.summary, display: draft.display ?? describeEntry(draft.summary) };
+    const summary = summarize(draft.entry, context.parentEntry?.state as unknown as EntryState | undefined, signer.verificationMethod);
+    return { summary, display: describeEntry(summary) };
+  }
+
+  /**
+   * Sign a draft and verify the whole resulting history against its exact
+   * parent, without committing anything (P6.1, P6.4). The result is a
+   * candidate for `submit` to a shared host, or for `commit` locally. A set
+   * Original's author entry takes one signer per signer reference not yet
+   * cosigned (P5.19): each is checked against the entry before anyone
+   * is asked to sign, and each is shown the entry as itself (P5.11).
+   */
+  async sign(draft: Draft, signer: OriginalsSigner | OriginalsSigner[]): Promise<SignedCandidate> {
+    const signers = Array.isArray(signer) ? signer : [signer];
+    if (signers.length === 0) this.requireSigner(undefined as never, draft.original);
+    for (const s of signers) this.requireSigner(s, draft.original);
+    await this.notRefused(draft.original, draft.entry.versionId);
+    const context = await this.signingContext(draft);
+    const had = draft.proofs ?? [];
+    const named = namedSigners(draft.entry);
+    // One signer for one named signer, nothing cosigned: exactly as before signer sets.
+    const single = named.length === 1 && signers.length === 1 && had.length === 0;
+    if (!single) checkCoverage(named, had, signers);
+    const options = (s: OriginalsSigner) => ({ type: "DataIntegrityProof" as const, cryptosuite: s.cryptosuite, verificationMethod: s.verificationMethod, proofPurpose: "assertionMethod" });
+    this.checkSizeBeforeSigning(draft, context, single ? [options(signers[0])] : named.map((r) => had.find((p) => p.verificationMethod === r.verificationMethod) ?? options(signers.find((s) => s.verificationMethod === r.verificationMethod)!)));
+    const scope = await this.checkScopeBeforeSigning(draft, context);
+    const proofs = [...had];
+    for (const s of signers) {
+      const shown = this.shownTo(draft, s, context);
+      proofs.push(await this.requestProof(draft, s, context, shown.summary, shown.display));
+    }
+    return this.candidate(draft, single ? proofs : ordered(named, proofs), context, scope);
+  }
+
+  /** Verify a signed entry against its exact parent and make it a candidate (P6.1, P6.4). */
+  private async candidate(draft: Draft, proof: DataIntegrityProof[], context: SigningContext, scope?: ScopeCheckResult): Promise<SignedCandidate> {
+    const entry: LogEntry = { ...draft.entry, proof };
+    const candidate = context.stored + serializeLog([entry]);
+    if (context.afterAnchor) checkInscribable(entry, draft.preview);
 
     const report = await this.verify(candidate, undefined, draft.bytes);
     const added = report.resources.versions.filter((v) => v.versionId === entry.versionId);
+    // Signed with an unchecked scope the caller allowed (P5.28): incomplete at this entry only, every
+    // earlier one verified. Kept as a candidate for a verifier that can check it; never committed here.
+    const failure = report.history.failure;
+    if (
+      scope?.status === "unchecked" && report.history.status === "incomplete" && failure?.code === "SCOPE_UNCHECKED" &&
+      failure.versionId === entry.versionId && report.history.entries === lines(candidate).length - 1
+    ) {
+      return {
+        kind: "candidate", original: draft.original, parent: draft.parent, versionId: entry.versionId, entry, line: JSON.stringify(entry), summary: draft.summary, bytes: draft.bytes,
+        ...(draft.preview ? { preview: draft.preview } : {}), scope,
+      };
+    }
     if (
       report.history.status !== "valid" || report.history.entries !== lines(candidate).length ||
       report.authorBinding.status !== "valid" || report.identityEvidence.status !== "complete" ||
@@ -1150,14 +2079,63 @@ export class OriginalsSDK {
     }
     const signed: SignedCandidate = {
       kind: "candidate", original: draft.original, parent: draft.parent, versionId: entry.versionId, entry, line: JSON.stringify(entry), summary: draft.summary, bytes: draft.bytes,
+      ...(draft.preview ? { preview: draft.preview } : {}),
     };
     this.signedReports.set(signed, { log: candidate, report });
     return signed;
   }
 
-  /** Sign, verify and durably commit a draft (P6.1, P6.2, P6.4). */
-  async commit(draft: Draft, signer: OriginalsSigner): Promise<CommitResult> {
+  /**
+   * Add one signer's proof to a draft (P5.19): for a set Original's
+   * author entry whose signers are not all present. The signer must be one the
+   * entry names and has not signed yet; it is shown the entry as itself
+   * (P5.11). Returns a new draft; the one given is unchanged. Nothing is
+   * verified or committed until `commitDraft` (or `finalizeDraft`).
+   */
+  async cosign(draft: Draft, signer: OriginalsSigner): Promise<Draft> {
     this.requireSigner(signer, draft.original);
+    await this.notRefused(draft.original, draft.entry.versionId);
+    const context = await this.signingContext(draft);
+    const had = draft.proofs ?? [];
+    const named = namedSigners(draft.entry);
+    if (!named.some((r) => r.verificationMethod === signer.verificationMethod)) {
+      sdkError("invalid-evidence", "SIGNER_NOT_NAMED", `${signer.verificationMethod} is not a signer this entry names (P5.22)`);
+    }
+    if (had.some((p) => p.verificationMethod === signer.verificationMethod)) sdkError("invalid-evidence", "PROOF_DUPLICATE", `${signer.verificationMethod} has already signed this draft`);
+    const options = (vm: string) => ({ type: "DataIntegrityProof" as const, cryptosuite: vm === signer.verificationMethod ? signer.cryptosuite : "eddsa-jcs-2022" as const, verificationMethod: vm, proofPurpose: "assertionMethod" });
+    this.checkSizeBeforeSigning(draft, context, named.map((r) => had.find((p) => p.verificationMethod === r.verificationMethod) ?? options(r.verificationMethod)));
+    await this.checkScopeBeforeSigning(draft, context);
+    const shown = this.shownTo(draft, signer, context);
+    const proof = await this.requestProof(draft, signer, context, shown.summary, shown.display);
+    return { ...draft, proofs: [...had, proof] };
+  }
+
+  /**
+   * The verified candidate of a cosigned draft, once every signer it names has
+   * signed (P5.19), with its proofs ordered by signer; for `submit`.
+   */
+  async finalizeDraft(draft: Draft): Promise<SignedCandidate> {
+    await this.notRefused(draft.original, draft.entry.versionId);
+    const context = await this.signingContext(draft);
+    const named = namedSigners(draft.entry);
+    checkCoverage(named, draft.proofs ?? [], []);
+    const scope = await this.checkScopeBeforeSigning(draft, context);
+    return this.candidate(draft, ordered(named, [...(draft.proofs ?? [])]), context, scope);
+  }
+
+  /** Verify and durably commit a cosigned draft once every signer it names has signed (P5.19; P6.1, P6.2, P6.4). */
+  async commitDraft(draft: Draft): Promise<CommitResult> {
+    const stored = (await this.store.get(draft.original))?.log ?? "";
+    if (versionIds(stored).includes(draft.entry.versionId)) {
+      return { status: "duplicate", original: await this.get(draft.original) };
+    }
+    return this.commitCandidate(await this.finalizeDraft(draft));
+  }
+
+  /** Sign, verify and durably commit a draft (P6.1, P6.2, P6.4). */
+  async commit(draft: Draft, signer: OriginalsSigner | OriginalsSigner[]): Promise<CommitResult> {
+    for (const s of Array.isArray(signer) ? signer : [signer]) this.requireSigner(s, draft.original);
+    if (Array.isArray(signer) && signer.length === 0) this.requireSigner(undefined as never, draft.original);
     const stored = (await this.store.get(draft.original))?.log ?? "";
     if (versionIds(stored).includes(draft.entry.versionId)) {
       return { status: "duplicate", original: await this.get(draft.original) };
@@ -1167,15 +2145,22 @@ export class OriginalsSDK {
 
   /** Store a verified candidate's new bytes, then replace the log atomically (P6.2). */
   private async commitCandidate(candidate: SignedCandidate): Promise<CommitResult> {
+    uncheckedNotKept(candidate, "committed");
     await this.notRefused(candidate.original, candidate.versionId);
     const stored = (await this.store.get(candidate.original))?.log ?? "";
     const log = stored + serializeLog([candidate.entry]);
     for (const [digest, bytes] of candidate.bytes) await this.store.putResource(digest, bytes);
+    // The author's body: "full", kept with the entry before it is committed, so whoever inscribes it
+    // later inscribes the body the author chose and was told of, never no body (P9.18, P9.30).
+    if (this.signedReports.get(candidate) && candidate.preview?.body === "full") {
+      this.bodyChoices.add(`${candidate.original} ${candidate.versionId}`);
+      await this.store.putBodyChoice?.(candidate.original, candidate.versionId, "full");
+    }
     await this.store.commit(candidate.original, { expectedHead: candidate.parent, log });
     const signed = this.signedReports.get(candidate);
     const report = signed?.log === log ? signed.report : await this.verify(log);
     await this.retain(report);
-    return { status: "committed", original: this.view(candidate.original, report) };
+    return { status: "committed", original: this.view(candidate.original, report), ...(candidate.preview ? { preview: candidate.preview } : {}) };
   }
 
   // ---------------------------------------------------------------- shared hosts
@@ -1189,19 +2174,34 @@ export class OriginalsSDK {
    */
   async submit(candidate: SignedCandidate, host: SharedHost): Promise<SubmitResult> {
     if (candidate?.kind !== "candidate" || typeof candidate.line !== "string") sdkError("invalid-evidence", "INPUT_INVALID", "submit takes a candidate from sign()");
+    uncheckedNotKept(candidate, "submitted");
     const did = candidate.original;
     await this.notRefused(did, candidate.versionId);
     const stored = await this.stored(did);
     const committed = lines(stored).includes(candidate.line);
     if (!committed && headOf(stored) !== candidate.parent) throw staleHead(did, candidate.parent, headOf(stored));
     // A shared host serves what it accepts (P6.7): nothing it could not serve is sent (P8.5, P14.13).
-    assertHostable(committed ? stored : `${stored.trimEnd()}\n${candidate.line}`);
+    assertHostable(committed ? stored : `${stored.trimEnd()}\n${candidate.line}`, this.options.hostedResourceLimit);
     // Kept before it is sent, with its staged bytes, so a lost acknowledgement is retried with the
     // same signed bytes (P6.4). Staged bytes are content addressed and never a version on their own (P6.1).
     for (const [digest, bytes] of candidate.bytes) await this.store.putResource(digest, bytes);
     await this.store.putPending(did, { parent: candidate.parent, entry: candidate.line });
+    // The host takes resource versions only: a preview is not one (P9.30), and it stays with this store.
+    const versions = new Set((candidate.entry.state as unknown as EntryState).transitions.map((t) => t.to));
+    const withEntry = committed ? stored : `${stored.trimEnd()}\n${candidate.line}\n`;
+    const identities: AuthorDidEvidence[] = await this.authorEvidence(withEntry);
+    // P5.25, P7.1: a child's entry is checked against its parent's log through the highest pin, with
+    // the parent's signers, so the host gets them as a package would carry them. A parent this store
+    // does not hold is not sent; the host then refuses the entry as incomplete, never accepts it.
+    const { parents } = await this.parentEvidence(withEntry, identities, []);
     const answer = checkAnswer(
-      await host.submit({ original: did, entry: candidate.line, resources: Object.fromEntries(candidate.bytes), identities: await this.authorEvidence(stored ? `${stored.trimEnd()}\n${candidate.line}` : candidate.line) }),
+      await host.submit({
+        original: did,
+        entry: candidate.line,
+        resources: Object.fromEntries([...candidate.bytes].filter(([digest]) => versions.has(digest))),
+        identities,
+        ...(parents.length > 0 ? { parents } : {}),
+      }),
       did,
     );
     if (answer.status === "stale-parent") {
@@ -1238,7 +2238,8 @@ export class OriginalsSDK {
     const bytes = new Map<string, Uint8Array>();
     for (const t of (unsigned.state as unknown as EntryState).transitions) {
       const data = await this.store.getResource(t.to);
-      if (data && resourceDigest(data) === t.to) bytes.set(t.to, data);
+      const checked = data && (await checkedBytes(data, t.to));
+      if (checked) bytes.set(t.to, checked);
     }
     return { kind: "candidate", original: did, parent: record.parent, versionId: entry.versionId, entry, line: record.entry, summary: summarize(unsigned, previous), bytes };
   }
@@ -1258,7 +2259,8 @@ export class OriginalsSDK {
     const bytes = new Map<string, Uint8Array>();
     for (const t of (unsigned.state as unknown as EntryState).transitions) {
       const data = await this.store.getResource(t.to);
-      if (data && resourceDigest(data) === t.to) bytes.set(t.to, data);
+      const checked = data && (await checkedBytes(data, t.to));
+      if (checked) bytes.set(t.to, checked);
     }
     const summary = summarize(unsigned, previous);
     const draft: Draft = { kind: "draft", signed: false, original: did, parent: record.parent, entry: unsigned, summary, display: describeEntry(summary), bytes };
@@ -1282,11 +2284,12 @@ export class OriginalsSDK {
    * own; a host that diverges from local history is a fork, not a parent.
    */
   async reconcile(did: string, input: ReconcileInput): Promise<SubmitResult> {
-    exactKeys(input, ["host", "refused", "author", "signer", "change"], "reconcile input");
+    exactKeys(input, ["host", "refused", "author", "signer", "signers", "change"], "reconcile input");
+    const signers = signersOf(input);
     if (input.change === undefined || input.change === null) {
       sdkError("invalid-evidence", "RECONCILE_CHANGE_REQUIRED", "reconcile needs the reconciled change; the SDK never merges (P6.8)");
     }
-    this.requireSigner(input.signer, did);
+    for (const s of Array.isArray(signers) ? signers : [signers]) this.requireSigner(s as OriginalsSigner, did);
     const kept = input.refused === undefined ? undefined : (await this.refused(did)).find((r) => r.versionId === input.refused);
     if (input.refused !== undefined && !kept) sdkError("invalid-evidence", "REFUSED_NOT_FOUND", `${input.refused} is not a refused candidate of ${did}`);
     const synced = await this.sync(did, input.host);
@@ -1298,7 +2301,7 @@ export class OriginalsSDK {
     if (typeof change !== "object" || change === null) sdkError("invalid-evidence", "RECONCILE_CHANGE_REQUIRED", "reconcile needs the reconciled change; the SDK never merges (P6.8)");
     exactKeys(change, ["name", "metadata", "resource"], "reconciled change");
     const draft = await this.prepareEdit(did, { ...change, parent: head.checkpoint, author: input.author });
-    const result = await this.submit(await this.sign(draft, input.signer), input.host);
+    const result = await this.submit(await this.sign(draft, signers as OriginalsSigner), input.host);
     // The refused candidate stays, labelled with what carried its change (P6.8).
     if (result.status !== "stale-parent" && kept) {
       const record = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === kept.versionId);
@@ -1309,23 +2312,59 @@ export class OriginalsSDK {
 
   // ---------------------------------------------------------------- evidence
 
-  /** An evidence package for the head or an exact checkpoint (P7.1). */
-  async package(did: string, options: { checkpoint?: string } = {}): Promise<EvidencePackage> {
+  /**
+   * An evidence package for the head or an exact checkpoint (P7.1). With
+   * `omitResources`, a partial package without those versions' bytes.
+   */
+  async package(did: string, options?: PackageOptions): Promise<EvidencePackage> {
+    options = optionsObject(options, ["checkpoint", "omitResources"], "package options");
+    if (options.checkpoint !== undefined && typeof options.checkpoint !== "string") sdkError("invalid-evidence", "INPUT_INVALID", "package options.checkpoint is a versionId");
+    const omit = omittedResources(options.omitResources);
     const log = await this.stored(did);
-    const view = await this.get(did, options);
+    const view = await this.get(did, options.checkpoint !== undefined ? { checkpoint: options.checkpoint } : {});
     const ids = versionIds(log);
     const prefix = `${lines(log).slice(0, ids.indexOf(view.checkpoint) + 1).join("\n")}\n`;
-    // A did:btco signer's history is read from Bitcoin, not packaged; it is listed as missing (P5.13).
+    // A did:btco signer's history is read from Bitcoin and never packaged, complete or not, so it is
+    // not a missing item either (P7.1, P5.13, P14.10; C12-298).
     const authors = (await this.packagedIdentities(prefix, view.report))
       .filter((a) => a.log !== undefined)
       .map(({ did, log, witness }) => ({ did, log, ...(witness !== undefined ? { witness } : {}) }));
     const missing: MissingItem[] = [];
-    const editorDids = new Set(signerDidsOf(prefix).filter((d) => d !== (view.report.identityEvidence.author ?? undefined)));
-    for (const did of signerDidsOf(prefix)) if (!authors.some((a) => a.did === did)) missing.push({ kind: "identity", did, role: editorDids.has(did) ? "editor" : "author" });
+    // A set Original has several author DIDs (P5.19); a single-author one names its author.
+    const roles = signerRolesOf(prefix);
+    const single = view.report.identityEvidence.author;
+    for (const did of roles.keys()) {
+      if (did.startsWith("did:btco:") || authors.some((a) => a.did === did)) continue;
+      const role = single !== null ? (did === single ? "author" : "editor") : (roles.get(did) ?? "author");
+      missing.push({ kind: "identity", did, role });
+    }
+    // P5.25, P7.1: a child's parent Original through the highest pin the packaged entries name, and
+    // its own parent through the highest pin of that, with their signers; one not held is missing.
+    const { parents } = await this.parentEvidence(prefix, authors, missing);
     const bytes: Record<string, Uint8Array> = {};
-    for (const v of view.report.resources.versions) {
+    // P7.1, P14.10: the objects scope checks read, each held one packaged, any other a missing item (P5.28).
+    for (const digest of view.report.scopeObjects.read) {
+      const held = await this.store.getResource(digest);
+      const checked = held && (await checkedBytes(held, digest));
+      if (checked) bytes[digest] = checked;
+      else missing.push({ kind: "object", digest });
+    }
+    for (const digest of view.report.scopeObjects.missing) {
+      if (!bytes[digest] && !missing.some((m) => m.kind === "object" && m.digest === digest)) missing.push({ kind: "object", digest });
+    }
+    const versions = view.report.resources.versions;
+    // Bytes are packaged by digest: a version is left out only when no packaged version names the same bytes.
+    const kept = new Set(versions.filter((v) => !omit(v)).map((v) => v.digest));
+    for (const v of versions) {
+      if (!kept.has(v.digest)) {
+        missing.push({ kind: "resource", version: v.version, digest: v.digest, versionId: v.versionId });
+        continue;
+      }
+      if (bytes[v.digest]) continue;
       const data = await this.store.getResource(v.digest);
-      if (data && resourceDigest(data) === v.digest) bytes[v.digest] = data;
+      // The bytes archived are the ones checked, never the store's buffer read again later.
+      const checked = data && (await checkedBytes(data, v.digest));
+      if (checked) bytes[v.digest] = checked;
       else missing.push({ kind: "resource", version: v.version, digest: v.digest, versionId: v.versionId });
     }
     const manifest: EvidenceManifest = {
@@ -1334,10 +2373,49 @@ export class OriginalsSDK {
       original: did,
       checkpoint: view.checkpoint,
       head: ids[ids.length - 1],
-      completeness: missing.length === 0 && view.report.identityEvidence.status === "complete" ? "complete" : "partial",
+      // Complete: every item a package can hold is in it (P7.1). A did:btco signer's history is never one.
+      completeness: missing.length === 0 ? "complete" : "partial",
       missing,
     };
-    return { bytes: writeEvidence({ manifest, log: prefix, authors, bytes }), manifest };
+    return { bytes: writeEvidence({ manifest, log: prefix, authors, bytes, ...(parents.length > 0 ? { parents } : {}) }), manifest };
+  }
+
+  /**
+   * P5.25, P7.1, P14.10: the parent Originals a child's `prefix` depends on,
+   * nearest first: each one's held log through the highest pin the entries
+   * before it name, and its own parent through the highest pin of that. Their
+   * signers' histories are added to `authors`, and a parent or signer not held
+   * to `missing`. A package and a shared-host submission carry the same.
+   */
+  private async parentEvidence(prefix: string, authors: Array<{ did: string; log?: string | unknown[]; witness?: unknown }>, missing: MissingItem[]): Promise<{ parents: Array<{ did: string; log: string }> }> {
+    const parents: Array<{ did: string; log: string }> = [];
+    for (let did = parentDidOf(prefix), pin = lastPin(prefix); did !== undefined && pin !== undefined && parents.length < ORIGINALS_LIMITS.parents;) {
+      let held: string | undefined;
+      try {
+        held = (await this.store.get(did))?.log;
+      } catch (error) {
+        if (!(error instanceof OriginalsError)) throw error;
+      }
+      const at = held ? versionIds(held).indexOf(pin) : -1;
+      if (!held || at < 0) {
+        missing.push({ kind: "parent", did, versionId: pin });
+        break;
+      }
+      const through = `${lines(held).slice(0, at + 1).join("\n")}\n`;
+      parents.push({ did, log: through });
+      for (const a of await this.authorEvidence(through)) {
+        if (a.log !== undefined && !authors.some((b) => b.did === a.did)) authors.push({ did: a.did, log: a.log, ...(a.witness !== undefined ? { witness: a.witness } : {}) });
+      }
+      for (const [signer, role] of signerRolesOf(through)) {
+        if (signer.startsWith("did:btco:") || authors.some((a) => a.did === signer) || missing.some((m) => m.kind === "identity" && m.did === signer)) continue;
+        missing.push({ kind: "identity", did: signer, role });
+      }
+      const next = parentDidOf(through);
+      if (next === did) break;
+      did = next;
+      pin = lastPin(through);
+    }
+    return { parents };
   }
 
   /**
@@ -1346,7 +2424,7 @@ export class OriginalsSDK {
    * bounded by a budget of their own (`retrievalLimits`).
    */
   async load(zip: Uint8Array, options: { bitcoin?: SatEvidence[] } = {}): Promise<LoadedEvidence> {
-    return this.loadContents(readEvidence(zip, this.options.archiveLimits), "package", [], undefined, options.bitcoin);
+    return this.loadContents(readEvidence(zip, this.options.archiveLimits), "package", [], undefined, options.bitcoin, isLocalCopy(zip));
   }
 
   private async loadContents(
@@ -1355,32 +2433,53 @@ export class OriginalsSDK {
     aliases: AliasEvidence[] = [],
     retrieval?: Retrieval,
     bitcoin?: SatEvidence[],
+    localCopy = false,
   ): Promise<LoadedEvidence> {
     const aliasEvidence = await this.aliasEvidence(contents.log, aliases);
     const comparisons = await this.comparisons(contents.log);
-    const run = (authors: AuthorDidEvidence[]) =>
-      verifyOriginal({
+    // P7.14 (and P7.1): a copy of an anchored Original's log that is not read from the anchor, a
+    // package's or a host's, is never preferred to it. Without the anchor a reader reports missing
+    // evidence and at most the entries before the first anchoring entry; that entry and every later
+    // one are not checked against the anchor. (A writer's own check of its committed log is P9.18's
+    // local copy, never this report.)
+    const all = lines(contents.log);
+    const k = localCopy || (bitcoin && bitcoin.length > 0) ? -1 : anchoringIndexOf(all);
+    const notCheckedAgainstAnchor = k > 0 ? all.slice(k).flatMap(versionIdOfLine) : [];
+    // P5.25: the package's parent logs, then any this store holds.
+    const parents = await this.heldParents(contents.log, contents.parents ?? []);
+    const objects = new Map<string, Uint8Array>();
+    const run = (authors: AuthorDidEvidence[]) => this.withObjects(objects, (find) => verifyOriginal({
+        ...(parents.length > 0 ? { parents } : {}),
         ...(bitcoin ? { bitcoin } : {}),
         aliases: aliasEvidence,
-        log: contents.log,
+        log: k > 0 ? serializeLines(all.slice(0, k)) : contents.log,
         authors,
-        bytes: contents.bytes,
-        checkpoint: contents.manifest.checkpoint,
+        bytes: find,
+        ...(k > 0 ? {} : { checkpoint: contents.manifest.checkpoint }),
         now: this.clock(),
         ...comparisons,
-      });
+      }), contents.bytes);
     // A host's snapshot is a copy, like a package: no fetch location, so the location rule does not
     // apply to its signer logs (P7.8; owner decision on #993's review).
     const supplied = contents.authors.map(({ did, log, witness }) => this.obtained({ did, log, ...(witness !== undefined ? { witness } : {}) }, from));
-    const base = await this.authorEvidence(contents.log, supplied, (comparisons.copies ?? []).flatMap((c) => (typeof c.log === "string" ? [c.log] : [])), comparisons.retained);
+    const others = [...(comparisons.copies ?? []), ...parents].flatMap((c) => (typeof c.log === "string" ? [c.log] : []));
+    const base = await this.authorEvidence(contents.log, supplied, others, comparisons.retained);
     const { report } = await this.withIdentities(contents.log, base, run, retrieval);
     const reasons = [...report.reasons];
+    if (k > 0 && !reasons.includes("bitcoin-evidence-missing")) reasons.push("bitcoin-evidence-missing");
     const m = contents.manifest;
     if (m.original !== report.original) reasons.push("manifest-original-mismatch");
     if (m.checkpoint !== m.head) reasons.push("package-checkpoint-is-not-its-head");
-    const actuallyComplete = report.resources.missing.length === 0 && report.identityEvidence.status === "complete";
+    // P7.1: complete means the package holds every item a package can hold: the bytes, and each signer's
+    // history except a did:btco signer's, which is read from Bitcoin and never packaged (C12-298).
+    const packaged = new Set(contents.authors.map((a) => a.did));
+    // P7.1, P5.25: and a child's parent logs through its pins, with their signers.
+    const packagedParents = contents.parents ?? [];
+    const actuallyComplete = report.resources.missing.length === 0 && report.scopeObjects.missing.length === 0 &&
+      [contents.log, ...packagedParents.map((p) => p.log)].flatMap(signerDidsOf).every((d) => d.startsWith("did:btco:") || packaged.has(d)) &&
+      (parentDidOf(contents.log) === undefined || packagedParents.some((p) => p.did === parentDidOf(contents.log)));
     if ((m.completeness === "complete") !== actuallyComplete) reasons.push("manifest-completeness-mismatch");
-    return { manifest: m, report: { ...report, current: report.current && reasons.length === report.reasons.length }, reasons };
+    return { manifest: m, report: { ...report, current: report.current && reasons.length === report.reasons.length }, reasons, notCheckedAgainstAnchor };
   }
 
   /**
@@ -1457,10 +2556,30 @@ export class OriginalsSDK {
     // a log and witness file from up to two locations, then from the latest verified location.
     const identityRequests = identities && this.options.identityFetch ? 6 * plan.authors.filter((did) => did.startsWith("did:webvh:")).length : 0;
     retrieval.plan(planned + identityRequests, files.size + planned);
-    for (const did of plan.authors) {
+    const fetchSigner = async (did: string) => {
       if (await put(`${signerPath(did)}/did.jsonl`, false)) await put(`${signerPath(did)}/did-witness.json`, false);
-    }
+    };
+    for (const did of plan.authors) await fetchSigner(did);
     for (const digest of plan.digests) await put(`resources/${digest}`, false, true);
+    // P5.25, P14.10: a child's parent logs, nearest first, each planned before it is requested, then
+    // their signers not already fetched. A parent the host does not serve is missing evidence.
+    const signers = new Set(plan.authors);
+    for (let did = parentDidOf(log), depth = 0; did !== undefined && depth < ORIGINALS_LIMITS.parents; depth++) {
+      retrieval.plan(1, files.size + 1);
+      const parentBytes = await put(`${parentPath(did)}/did.jsonl`, false);
+      if (!parentBytes) break;
+      const parentLog = text(parentBytes, `${base}${parentPath(did)}/did.jsonl`);
+      const added = retrievalPlan(parentLog).authors.filter((a) => !signers.has(a));
+      const addedIdentityRequests = identities && this.options.identityFetch ? 6 * added.filter((a) => a.startsWith("did:webvh:")).length : 0;
+      retrieval.plan(2 * added.length + addedIdentityRequests, files.size + 2 * added.length);
+      for (const a of added) {
+        signers.add(a);
+        await fetchSigner(a);
+      }
+      const next = parentDidOf(parentLog);
+      if (next === undefined || next === did) break;
+      did = next;
+    }
     return { alias, files };
   }
 
@@ -1489,12 +2608,17 @@ export class OriginalsSDK {
    * reported as a fork. Author evidence is stored only when it is at least as
    * new as what this store has verified (P7.8).
    */
-  async import(zip: Uint8Array): Promise<ImportResult> {
-    return this.importContents(readEvidence(zip, this.options.archiveLimits));
+  async import(zip: Uint8Array, options?: ImportOptions): Promise<ImportResult> {
+    options = optionsObject(options, ["original", "requireResources"], "import options");
+    if (options.original !== undefined && typeof options.original !== "string") sdkError("invalid-evidence", "INPUT_INVALID", "import options.original is a DID");
+    if (options.requireResources !== undefined && typeof options.requireResources !== "boolean") sdkError("invalid-evidence", "INPUT_INVALID", "import options.requireResources is a boolean");
+    return this.importContents(readEvidence(zip, this.options.archiveLimits), options.original, "package", options.requireResources === true);
   }
 
-  private async importContents(contents: EvidenceContents, expected?: string, from: "package" | "host" = "package"): Promise<ImportResult> {
-    const loaded = await this.loadContents(contents, from);
+  private async importContents(contents: EvidenceContents, expected?: string, from: "package" | "host" = "package", requireResources = false): Promise<ImportResult> {
+    // Importing stores a copy (P7.5), checked whole like the writer's local copy (P9.18): never current
+    // without the anchor, and not a report given to a reader, which `load` makes (P7.14).
+    const loaded = await this.loadContents(contents, from, [], undefined, undefined, true);
     const r = loaded.report;
     if (!r.original || r.history.status !== "valid" || r.authorBinding.status !== "valid" || r.identityEvidence.status !== "complete") {
       sdkError("invalid-evidence", "IMPORT_REJECTED", "the package does not verify", { report: r });
@@ -1507,15 +2631,45 @@ export class OriginalsSDK {
     if (r.head !== own[own.length - 1]) {
       sdkError("invalid-evidence", "IMPORT_REJECTED", "the package's log does not verify to its last entry", { report: r });
     }
-    const did = r.original;
+    if (requireResources) await this.requireHeld(contents, r);
+    // P5.25: the parent logs the child verified against are kept, where this store holds none.
+    for (const parent of contents.parents ?? []) {
+      if (!r.parentAuthority || r.parentAuthority.status !== "verified") break;
+      if (!(await this.store.get(parent.did))) await this.store.commit(parent.did, { expectedHead: null, log: parent.log });
+    }
+    return this.storeImport(contents, r, from);
+  }
+
+  /**
+   * Store a verified import unless it would roll back or replace local
+   * history (P7.5): a prefix of the local log keeps the local one, and a
+   * diverging branch is kept beside it and reported as a conflict.
+   */
+  private async storeImport(
+    contents: Pick<EvidenceContents, "log" | "authors" | "bytes">,
+    r: OriginalsReport,
+    from: "package" | "host" | "fetched",
+    carried?: { resolveSigners: boolean },
+  ): Promise<ImportResult> {
+    const did = r.original!;
     const incoming = versionIds(contents.log);
     const local = (await this.store.get(did))?.log;
-    const result = async (status: ImportResult["status"]): Promise<ImportResult> => ({ status, original: await this.get(did) });
+    // P7.13: an Original first stored from a carried file is marked, so later reads make no resolver
+    // request without the caller's opt-in; the import's own read uses only the import's opt-in.
+    // The store keeps the mark once the log is committed (a FileStore lists an Original by its directory).
+    const marked = carried !== undefined && !local;
+    if (marked) this.carriedImports.add(did);
+    // Importing a carried file is never an opt-in (P7.13): its own read resolves only on the caller's,
+    // whether or not the Original was already held.
+    const result = async (status: ImportResult["status"]): Promise<ImportResult> => ({ status, original: await this.read(did, {}, carried ? carried.resolveSigners : undefined) });
     if (local) {
       const have = versionIds(local);
       const sharesPrefix = (a: string[], b: string[]) => a.every((id, i) => b[i] === id);
-      if (have.length === incoming.length && sharesPrefix(incoming, have)) return result("already-current");
-      if (incoming.length < have.length && sharesPrefix(incoming, have)) return result("kept-newer-local");
+      // Nothing new to store but content: keep supplied bytes the held log names, each matching its digest (P7.3).
+      if (incoming.length <= have.length && sharesPrefix(incoming, have)) {
+        await this.keepBytes(contents, local);
+        return result(incoming.length === have.length ? "already-current" : "kept-newer-local");
+      }
       if (!sharesPrefix(have, incoming)) {
         await this.keepEvidence(contents, r, from);
         await this.store.putBranch(did, contents.log);
@@ -1531,12 +2685,53 @@ export class OriginalsSDK {
     }
     await this.keepEvidence(contents, r, from);
     await this.store.commit(did, { expectedHead: headOf(local), log: contents.log });
+    if (marked) await this.store.putCarriedImport?.(did);
     return result("imported");
   }
 
-  private async keepEvidence(contents: EvidenceContents, report: OriginalsReport, from: "package" | "host"): Promise<void> {
+  /**
+   * Every resource version the imported log introduces, not only those up to
+   * the manifest's checkpoint, is in the package, matching, or already held
+   * here, matching (P4.3, P7.4): the whole log is stored, so a manifest that
+   * names an earlier or unknown checkpoint cannot narrow the check.
+   */
+  private async requireHeld(contents: EvidenceContents, r: OriginalsReport): Promise<void> {
+    const versions = logResourceVersions(contents.log);
+    const supplied = (digest: string) => (Object.prototype.hasOwnProperty.call(contents.bytes, digest) ? contents.bytes[digest] : undefined);
+    const mismatched = versions.filter((v) => {
+      const data = supplied(v.digest);
+      return data !== undefined && !(data.length === v.size && resourceDigest(data) === v.digest);
+    });
+    if (mismatched.length > 0) {
+      sdkError("invalid-evidence", "RESOURCE_DIGEST_MISMATCH", `the packaged bytes of version ${mismatched[0].version} do not match its digest`, { report: r });
+    }
+    const missing: Array<{ version: number; digest: string; versionId: string }> = [];
+    for (const v of versions) {
+      if (supplied(v.digest) !== undefined) continue;
+      const held = await this.resourceBytes(v.digest);
+      if (!held) missing.push({ version: v.version, digest: v.digest, versionId: v.versionId });
+      // Held bytes are held to the signed descriptor as supplied bytes are: digest and size (P4.3).
+      else if (held.length !== v.size) {
+        sdkError("invalid-evidence", "RESOURCE_DIGEST_MISMATCH", `the held bytes of version ${v.version} are ${held.length} bytes; its descriptor says ${v.size}`, { report: r });
+      }
+    }
+    if (missing.length > 0) {
+      sdkError("unavailable-bytes", "RESOURCES_NOT_HELD", `the package leaves out ${missing.length} resource version(s) this store does not hold, starting with version ${missing[0].version}`, { missing, report: r });
+    }
+  }
+
+  /** Store supplied bytes that `log` names, each only under its own digest. */
+  private async keepBytes(contents: Pick<EvidenceContents, "bytes">, log: string): Promise<void> {
+    const named = new Set(digestsOf(log));
     for (const [digest, bytes] of Object.entries(contents.bytes)) {
-      if (resourceDigest(bytes) === digest) await this.store.putResource(digest, bytes);
+      if (named.has(digest) && resourceDigest(bytes) === digest) await this.store.putResource(digest, bytes);
+    }
+  }
+
+  private async keepEvidence(contents: Pick<EvidenceContents, "authors" | "bytes">, report: OriginalsReport, from: "package" | "host" | "fetched"): Promise<void> {
+    for (const [digest, bytes] of Object.entries(contents.bytes)) {
+      const checked = await checkedBytes(bytes, digest);
+      if (checked) await this.store.putResource(digest, checked);
     }
     for (const evidence of contents.authors) {
       const history = await verifyAuthorHistory(evidence, { now: this.clock() });
@@ -1546,6 +2741,152 @@ export class OriginalsSDK {
         await this.store.putAuthorEvidence(this.obtained({ did: evidence.did, log: evidence.log, ...(evidence.witness !== undefined ? { witness: evidence.witness } : {}) }, from));
       }
     }
+  }
+
+  // ---------------------------------------------------------------- carried logs
+
+  /**
+   * The accepted checkpoint a carried file is written for, its entries from
+   * genesis, and its version's bytes (P7.15). A draft, a pending or refused
+   * candidate, or anything else not committed is not one; nor is an entry from
+   * the anchoring entry on unless the anchor shows it accepted (P9.12): pass
+   * `bitcoin`, what an adapter read from the anchoring sat.
+   */
+  private async carriedCheckpoint(did: string, options: CarryOptions): Promise<{ entries: LogEntry[]; version: Uint8Array }> {
+    const log = await this.stored(did);
+    const ids = versionIds(log);
+    const checkpoint = options.checkpoint ?? ids[ids.length - 1];
+    const at = ids.indexOf(checkpoint);
+    if (at < 0) sdkError("invalid-evidence", "CARRIER_NOT_ACCEPTED", `${checkpoint} is not a committed checkpoint of ${did}: a carrier is written only for an accepted checkpoint, never a draft (P7.15, P6.3)`);
+    const view = await this.get(did, { checkpoint, ...(options.bitcoin ? { bitcoin: options.bitcoin } : {}) });
+    if (!view.validAsOf) sdkError("invalid-evidence", "CARRIER_NOT_ACCEPTED", `${checkpoint} does not verify, so it is not an accepted checkpoint (P7.15)`, { report: view.report });
+    const entries = lines(log).slice(0, at + 1).map((line) => parseJson(line) as unknown as LogEntry);
+    const k = anchoringIndex(entries);
+    if (k >= 0) {
+      // P7.15, P9.12: after anchoring, only an entry accepted on the anchor is an accepted checkpoint.
+      const a = view.report.anchoring;
+      const accepted = a?.status === "anchored" ? [a.anchor!.versionId, ...a.accepted.map((p) => p.versionId)] : [];
+      if (!accepted.includes(checkpoint)) {
+        sdkError("invalid-evidence", "CARRIER_NOT_ACCEPTED", `${checkpoint} is at or after the anchoring entry and not accepted on the anchor${options.bitcoin ? "" : " (no Bitcoin evidence was given)"} (P7.15, P9.12)`, { report: view.report });
+      }
+    }
+    const state = entries[entries.length - 1].state as unknown as EntryState;
+    const version = await this.resourceBytes(state.asset.resource.digest);
+    if (!version) sdkError("unavailable-bytes", "RESOURCE_NOT_HELD", `this store does not hold the bytes of the version ${checkpoint} names`);
+    return { entries, version };
+  }
+
+  /**
+   * What a carried file of `did` at the head, or an exact checkpoint, would
+   * disclose (P7.15): the whole history, every earlier name and metadata, the
+   * signers' DIDs, and for a JSON carrier that the document's data gains a
+   * member. Show it to the user, then pass it to `carry`.
+   */
+  async carriedDisclosure(did: string, options?: CarryOptions): Promise<CarriedDisclosure> {
+    options = optionsObject(options, ["checkpoint", "bitcoin"], "carry options");
+    const { entries } = await this.carriedCheckpoint(did, options);
+    return carriedDisclosure(entries);
+  }
+
+  /**
+   * Write a carried file (P7.11, P7.15): the version the checkpoint names,
+   * with the log from genesis through it in the carrier its media type has.
+   * `disclosed` is the disclosure the user was shown (`carriedDisclosure`).
+   * Refused for a checkpoint that is not accepted, a media type with no
+   * carrier, or a version the carrier cannot be added to (P14.16, P14.17); the
+   * log is then offered separately, as `committedLog`. Nothing is signed, and
+   * the Original does not change (P7.16).
+   */
+  async carry(did: string, options: CarryOptions & { disclosed: CarriedDisclosure }): Promise<CarriedFile> {
+    options = optionsObject(options, ["checkpoint", "bitcoin", "disclosed"], "carry options");
+    const { entries, version } = await this.carriedCheckpoint(did, options);
+    const bytes = await writeCarriedFile(version, entries, { disclosed: options.disclosed });
+    const disclosure = carriedDisclosure(entries);
+    return { kind: "carried-file", bytes, original: disclosure.original, checkpoint: disclosure.checkpoint, mediaType: disclosure.mediaType, carrier: disclosure.carrier, disclosure };
+  }
+
+  /** Read a carried file with this store's retained evidence, resolving signer DIDs only on `resolveSigners` (P7.13). */
+  private async carriedRead(file: Uint8Array, options: ReadCarriedOptions): Promise<{ report: CarriedFileReport; authors: AuthorDidEvidence[] }> {
+    const source = this.options.authors;
+    // A configured list and this store's retained evidence make no request (P7.13).
+    const given = async (did: string): Promise<AuthorDidEvidence[]> => {
+      const listed = Array.isArray(source) ? source.find((a) => a.did === did) : undefined;
+      const kept = await this.store.getAuthorEvidence(did);
+      return [...(listed ? [{ ...listed, source: listed.source ?? ("supplied" as const) }] : []), ...(kept ? [{ ...kept, source: "retained" as const }] : [])];
+    };
+    const choose = async (candidates: AuthorDidEvidence[]) => newestEvidence(await Promise.all(candidates.map((c) => this.held(c))))?.chosen;
+    const text = carriedLogText(file, options.hint);
+    const authors: AuthorDidEvidence[] = [];
+    for (const did of text ? signerDidsOf(text) : []) {
+      const chosen = await choose(await given(did));
+      if (chosen) authors.push(chosen);
+    }
+    const used = [...authors];
+    // Only on the caller's opt-in is the configured source asked (P7.13, P8.5).
+    const resolveSigners =
+      options.resolveSigners === true && typeof source === "function"
+        ? async (did: string) => {
+            const fetched = await source(did);
+            const chosen = fetched ? await choose([this.obtained(fetched, "fetched")]) : undefined;
+            if (chosen) used.push(chosen);
+            return chosen;
+          }
+        : undefined;
+    const report = await readCarriedFile(file, {
+      ...(options.hint !== undefined ? { hint: options.hint } : {}),
+      authors,
+      ...(resolveSigners ? { resolveSigners } : {}),
+      ...(options.bitcoin ? { bitcoin: options.bitcoin } : {}),
+      ...(text ? await this.comparisons(text) : {}),
+      now: this.clock(),
+    });
+    // Asked for, even when nothing was resolvable: the report says the caller opted in.
+    if (options.resolveSigners === true) report.signers.requested = true;
+    return { report, authors: used };
+  }
+
+  /**
+   * Read a carried file (P7.12-P7.14): the carrier removed exactly, checked
+   * against the last entry's media type, the remaining bytes against its
+   * descriptor, and the log verified. No DID is resolved unless
+   * `resolveSigners` is true; until signer histories are had the proofs are
+   * unchecked and nothing is verified (P7.13). A carried file is never an
+   * evidence package and makes no claim to be complete (P7.11).
+   */
+  async readCarried(file: Uint8Array, options?: ReadCarriedOptions): Promise<CarriedFileReport> {
+    options = optionsObject(options, ["resolveSigners", "bitcoin", "hint"], "readCarried options");
+    return (await this.carriedRead(file, options)).report;
+  }
+
+  /**
+   * Import a carried file's log and version (P7.14, P7.5): only a log that
+   * verifies to its last entry. It never replaces newer local history
+   * (`kept-newer-local`), and a different branch is kept beside the local one
+   * and reported as a conflict. The version's bytes are kept when they are
+   * that version. Importing signs nothing (P7.16). Importing is not an
+   * opt-in to resolve: an offline import stays offline, and later reads of
+   * an Original it first stored make no resolver request unless the caller
+   * opts in again (`get(did, { resolveSigners: true })`; P7.13).
+   */
+  async importCarried(file: Uint8Array, options?: ImportCarriedOptions): Promise<ImportResult> {
+    options = optionsObject(options, ["resolveSigners", "bitcoin", "original", "hint"], "importCarried options");
+    const { report: c, authors } = await this.carriedRead(file, options);
+    const r = c.report;
+    // As for a package (P7.5): the log verifies to its own last entry. A fork with local history
+    // leaves it unverified as a whole, and is kept as a branch below, never dropped.
+    const verifies = r !== null && r.original !== null && r.history.status === "valid" && r.authorBinding.status === "valid" && r.identityEvidence.status === "complete" && r.head === c.checkpoint;
+    if (!verifies || c.anchoring.status === "bitcoin-unread") {
+      sdkError("invalid-evidence", "IMPORT_REJECTED", "the carried log does not verify to its last entry", { carried: c });
+    }
+    if (options.original !== undefined && r.original !== options.original) {
+      sdkError("invalid-evidence", "IMPORT_REJECTED", `the carried log is for ${r.original}, not ${options.original}`, { carried: c });
+    }
+    const log = carriedLogText(file, options.hint);
+    if (log === undefined) sdkError("invalid-evidence", "IMPORT_REJECTED", "the file has no carried log", { carried: c });
+    // The log is imported on its own result; the bytes only when they are its version (P7.12).
+    const bytes: Record<string, Uint8Array> = c.verified.version && c.descriptor && c.version ? { [c.descriptor.digest]: c.version } : {};
+    const evidence = authors.filter((a) => a.log !== undefined).map(({ did, log: l, witness }) => ({ did, log: l, ...(witness !== undefined ? { witness } : {}) }));
+    return this.storeImport({ log, authors: evidence, bytes }, r, "fetched", { resolveSigners: options.resolveSigners === true });
   }
 }
 

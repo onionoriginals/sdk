@@ -26,7 +26,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
  * landing runs in the browser to prepare and sign an Original's inscription
  * (plan 011, PR 10b); the other SDK entries reach Node-only paths lazily.
  */
-const SDK_BROWSER_FIRST = new Set(['originals/index.js', 'originals/bitcoin-writer.js']);
+const SDK_BROWSER_FIRST = new Set(['originals/index.js', 'originals/bitcoin-writer.js', 'did/index.js']);
 const sdkExports = JSON.parse(readFileSync(resolve(ROOT, 'packages/sdk/package.json'), 'utf8')).exports ?? {};
 const SDK_ENTRIES = Object.values(sdkExports)
   .filter((value) => typeof value === 'object' && value !== null && typeof value.import === 'string' && value.import.endsWith('.js'))
@@ -44,11 +44,15 @@ const GUARDED_ENTRIES = [
   { dist: 'packages/vh/dist', entry: 'fetch/index.js', browserFirst: true },
   { dist: 'packages/vh/dist', entry: 'webvh/index.js', browserFirst: true },
   { dist: 'packages/vh/dist', entry: 'originals/index.js', browserFirst: true },
+  { dist: 'packages/vh/dist', entry: 'og/index.js', browserFirst: true },
   // @originals/auth's root is types + the isomorphic turnkeySignBytes, and its
   // client entry runs in a browser by definition. Neither was guarded, which is
   // how a Buffer-dependent "isomorphic" export shipped green (plan 046, item 2).
   { dist: 'packages/auth/dist', entry: 'index.js', browserFirst: true },
   { dist: 'packages/auth/dist', entry: 'client/index.js', browserFirst: true },
+  // @originals/code (plan 049): the root entry (objects, documents, verification,
+  // bundles, the workspace) runs in a browser; `fs` and `git` are Node-only subpaths.
+  { dist: 'packages/code/dist', entry: 'index.js', browserFirst: true },
 ];
 
 /**
