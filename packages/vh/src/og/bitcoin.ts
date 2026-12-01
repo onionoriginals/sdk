@@ -673,7 +673,7 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered): Promis
   const uniqueness = evidence.originalsIndex && undecided.length === 0 ? { "established-through": evidence.originalsIndex.through } : "provisional" as const;
   const rest: Omit<Axes, "outcome"> = {
     binding: "bound", history: "valid", identity: "complete", authority: "current", state: "current",
-    availability, offline: offlineFrom(sortedDiagnostics), bitcoin: "anchored",
+    lifecycle: stateOf(head.entry).asset.status, availability, offline: offlineFrom(sortedDiagnostics), bitcoin: "anchored",
   };
   const report: Report = {
     type: "OriginalsVerificationReport",
