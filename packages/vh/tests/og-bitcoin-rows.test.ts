@@ -45,6 +45,25 @@ describe('anchoring (P9.10, P9.16, P9.18)', () => {
     expect(transferCheck(r)).toBe(true);
   });
 
+  test('T7-080: the selected later Bitcoin deactivation is reported beside an unchanged transfer verdict', async () => {
+    const { w, anchor, chain } = await anchoredWorld();
+    const active = await verifyOriginal(chain.evidence(w.did));
+    expect(active.checkpoint).toBe(anchor.versionId);
+    expect(axes(active).lifecycle).toBe('active');
+    expect(transferCheck(active)).toBe(true);
+    const stopped = await later(w, anchor, (s) => {
+      s.operation = 'deactivate';
+      s.asset.status = 'deactivated';
+    }, { parameters: { deactivated: true } });
+    chain.publish(SAT, pub1(stopped));
+    const report = await verifyOriginal(chain.evidence(w.did));
+    expect(report.checkpoint).toBe(stopped.versionId);
+    expect(labelOf(report, stopped)).toMatchObject({ status: 'accepted', ordering: 'chain-ordered' });
+    expect(axes(report).lifecycle).toBe('deactivated');
+    expect(defaultCheck(report)).toBe(true);
+    expect(transferCheck(report)).toBe(true);
+  });
+
   test('T9-074: an Originals index trusted through block N establishes uniqueness through N only', async () => {
     const { w, chain } = await anchoredWorld();
     const r = await verifyOriginal(chain.evidence(w.did, { originalsIndex: { name: 'og-index', through: 205 } }));

@@ -119,6 +119,11 @@ describe('the anchoring entry, the local copy and the disclosure (P9.10, P9.18)'
     expect(text).toMatch(/will NOT hold the version/);
     expect(text).toMatch(/2500 sats/);
     expect(disclosure({ name: 'x', mediaType: 'image/svg+xml', bytes: 10, body: 'full', previewMessage: '', parts: 1, feeSats: 1n, feeRate: 1, network: 'mainnet', author: 'a' }).lines.join()).toMatch(/active content/);
+    // An author's own preview of a version that is not an image is the inscribed body too (P9.18, P9.30).
+    const own = (previewMediaType: string) => disclosure({ name: 'x', mediaType: 'text/markdown', bytes: 10, body: 'preview', previewMessage: 'your preview', previewMediaType, parts: 1, feeSats: 1n, feeRate: 1, network: 'mainnet', author: 'a' }).lines.join();
+    expect(own('image/svg+xml')).toMatch(/active content/);
+    expect(own('text/html')).toMatch(/active content/);
+    expect(own('image/webp')).not.toMatch(/active content/);
   });
 });
 
@@ -156,9 +161,9 @@ describe('commit and reveal (P14.12, P9.32)', () => {
 });
 
 describe('describing the transfer check (P7.22, T7-074)', () => {
-  const report = (diagnostics: Array<{ code: string; item: { kind: string; id: string } }>) => ({
+  const report = (diagnostics: Array<{ code: string; item: { kind: string; id: string } }>, lifecycle = 'active') => ({
     type: 'OriginalsVerificationReport', profile: 'og:1.0-draft.1', original: 'did:og:x', checkpoint: '2-x', evidence: { inputs: [], network: 'regtest', tip: { height: 120, hash: 'h' }, depth: 1 },
-    axes: { outcome: 'verified', binding: 'bound', history: 'valid', identity: 'complete', authority: 'current', state: 'current', availability: 'complete', offline: 'self-contained', bitcoin: 'anchored' },
+    axes: { outcome: 'verified', binding: 'bound', history: 'valid', identity: 'complete', authority: 'current', state: 'current', lifecycle, availability: 'complete', offline: 'self-contained', bitcoin: 'anchored' },
     entries: [], signers: [], diagnostics: diagnostics.map((d) => ({ ...d, rule: 'P7.22', reason: '' })),
     bitcoin: { sat: 'did:btco:reg:5', holder: { address: 'bcrt1pnew', uniqueness: 'provisional' }, conflictingAnchors: [], unverifiable: [], waiting: [] },
   }) as never;
@@ -169,6 +174,11 @@ describe('describing the transfer check (P7.22, T7-074)', () => {
     expect(text).toMatch(/passes/);
     expect(text).toMatch(/does not check how deep the transaction that last moved the sat is/);
     expect(text).not.toMatch(/confirmations of the transfer|transfer has \d+ confirmations|\(6 confirmations\)/i);
+  });
+
+  test('T7-080: deactivation is shown next to a passing transfer verdict', () => {
+    expect(describeTransferCheck(report([], 'deactivated'))).toContain('passes. The Original is deactivated.');
+    expect(describeTransferCheck(report([]))).not.toContain('deactivated');
   });
 
   test('a shallow publication fails it and is named', () => {
