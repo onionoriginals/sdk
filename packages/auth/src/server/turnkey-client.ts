@@ -525,7 +525,11 @@ async function getOrCreateTurnkeySubOrgUnlocked(
 
 /** The sub-org ID from any versioned create-sub-organization result in a completed activity. */
 function subOrgIdFromActivity(response: unknown): string | undefined {
-  const activityResult = (response as { activity?: { result?: unknown } } | null)?.activity?.result;
+  const activity = (response as { activity?: { status?: unknown; result?: unknown } } | null)?.activity;
+  // A failed, rejected or still-pending activity may carry a result shape too;
+  // only a completed one created a sub-organization.
+  if (activity?.status !== 'ACTIVITY_STATUS_COMPLETED') return undefined;
+  const activityResult = activity.result;
   if (!activityResult || typeof activityResult !== 'object') return undefined;
   for (const [key, value] of Object.entries(activityResult)) {
     if (!/^createSubOrganizationResultV\d+$/.test(key) || !value || typeof value !== 'object') continue;

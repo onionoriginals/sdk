@@ -401,6 +401,37 @@ describe('turnkey-client', () => {
       });
     });
 
+    for (const status of ['ACTIVITY_STATUS_FAILED', 'ACTIVITY_STATUS_PENDING']) {
+      test(`does not take a sub-org ID from a ${status} activity`, async () => {
+        const client = createTurnkeyClient({
+          apiPublicKey: 'test-public-key',
+          apiPrivateKey: 'test-private-key',
+          organizationId: 'parent_org_123',
+        });
+        const api = client.apiClient();
+        // Exhaust polling at once so a pending activity is returned as-is.
+        Object.assign((api as unknown as { config: object }).config, { activityPoller: { intervalMs: 0, numRetries: 0 } });
+        const activity = {
+          id: 'act_1',
+          organizationId: 'parent_org_123',
+          status,
+          result: { createSubOrganizationResultV8: { subOrganizationId: 'not_created' } },
+        };
+        const request = mock(async (url: string) => {
+          if (url === '/public/v1/query/list_suborgs') return { organizationIds: [] };
+          if (url === '/public/v1/submit/create_sub_organization') return { activity };
+          if (url === '/public/v1/query/get_activity') return { activity };
+          throw new Error(`Unexpected Turnkey request: ${url}`);
+        });
+        Object.assign(api, { request });
+        client.apiClient = () => api;
+
+        await expect(getOrCreateTurnkeySubOrg('new@example.com', client)).rejects.toMatchObject({
+          code: AUTH_TURNKEY_ERROR_CODES.subOrgCreateFailed,
+        });
+      });
+    }
+
     test('creates new sub-org when none exists', async () => {
       const createSubOrganization = mock(() =>
         Promise.resolve({
