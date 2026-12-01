@@ -11,15 +11,16 @@
  * A sat holds at most one Original (P9.34); the first valid anchor in chain
  * order wins (P9.16).
  */
+import { buyerReportVisitBudget, comparePosition, continueBuyerClassification, earlierAnchorReports, signerSatWithHolderWarnings, type BuyerClassificationBudget } from "./buyer-classification.js";
 import { isJsonObject, type JsonObject } from "../json/index.js";
 import { decodeCbor } from "../originals/cbor.js";
 import { checkChainLink, checkEntryShape, checkParameters, parseLogFile, resourceDigest, versionNumber, type OgEntry } from "./log.js";
 import { envelopesInWitness, parseEnvelope, parseTransaction, readInscription, type InscriptionReading } from "./inscription.js";
-import { offlineFrom, outcomeOf, reportInputs, sortDiagnostics, type Axes, type Diagnostic, type EntryLabel, type EvidenceSet, type InscriptionRead, type Report, type SatRead, type SignerLabel } from "./report.js";
+import { isOutputOutpoint, offlineFrom, outcomeOf, reportInputs, sortDiagnostics, unavailableBuyerReport, verifiedBuyerReport, type Axes, type BuyerVerificationResult, type Diagnostic, type EntryLabel, type EvidenceSet, type InscriptionRead, type MissingAnchorEvidence, type Report, type SatRead, type SatReadHolder, type SignerLabel, type Tip } from "./report.js";
 import { OG_LIMITS, OG_METHOD, OgRuleError, reject } from "./rules.js";
 import { checkBinding, listsKey, lookupVersion, type SignerHistory, type SignerVersion } from "./signers.js";
 import { advance, btcoDid, checkTransition, genesisContext, isEditorEntry, parseBtco, signerMethodOf, stateOf, type BitcoinNetwork, type BranchContext } from "./state.js";
-import { byLogOrder, registerAnchoredEvaluator, signerLabelOf, signerLogs, unsupportedReport, verifyHistories, verifyOffChain, type Gathered, type Histories } from "./verify.js";
+import { byLogOrder, registerAnchoredEvaluator, signerLabelOf, signerLogs, unsupportedReport, verifyHistories, verifyOffChain, type BuyerVerificationOptions, type Gathered, type Histories } from "./verify.js";
 
 // ---------------------------------------------------------------------------
 // Chain order and sat reads
@@ -31,7 +32,7 @@ export interface Position {
 }
 
 /** P9.13: block height, then transaction index, then inscription index. */
-export const chainOrder = (a: Position, b: Position) => a.height - b.height || a.txIndex - b.txIndex || a.inscriptionIndex - b.inscriptionIndex;
+export const chainOrder = (a: Position, b: Position) => comparePosition(a, b);
 
 const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
 
@@ -45,9 +46,20 @@ export interface MergedSat {
   complete: boolean;
   /** The indexes disagree on the list, its order or the holder (P9.10, P9.31). */
   disputed: boolean;
-  holder: string | null;
+  holder: { address: string | null; outpoint: string | null };
+  explicitTip?: Tip;
   indexes: string[];
 }
+
+function normalizedHolder(holder: SatRead["holder"]): MergedSat["holder"] {
+  if (holder == null) return { address: null, outpoint: null };
+  if (!isOutputOutpoint(holder.outpoint) || (holder.address !== null && typeof holder.address !== "string")) {
+    reject("P7.17", "SAT_HOLDER_FORM", "the sat holder must give a canonical output and a string or null address");
+  }
+  return { address: holder.address, outpoint: holder.outpoint };
+}
+
+const sameTip = (a: Tip, b: Tip) => a.height === b.height && a.hash === b.hash;
 
 /** Merge one sat's reads by every index used (P9.10, P9.31): they must agree exactly, at one tip. */
 export function mergeSat(sat: string, reads: SatRead[], depth: number): MergedSat {
@@ -56,10 +68,13 @@ export function mergeSat(sat: string, reads: SatRead[], depth: number): MergedSa
   const satNumber = btco.sat.toString();
   const ordered = (r: SatRead) => r.inscriptions.filter((i) => i.sat === satNumber).sort(chainOrder);
   const first = ordered(reads[0]);
-  let disputed = false;
+  const holder = normalizedHolder(reads[0].holder);
+  const explicitTip = reads.find((r) => r.tip !== undefined)?.tip;
+  let disputed = !!explicitTip && reads.some((r) => r.tip !== undefined && !sameTip(r.tip, explicitTip));
   for (const r of reads.slice(1)) {
     const o = ordered(r);
-    if (o.length !== first.length || o.some((x, k) => x.id !== first[k].id || chainOrder(x, first[k]) !== 0 || !sameBytes(x.envelope, first[k].envelope)) || (r.holder ?? null) !== (reads[0].holder ?? null)) disputed = true;
+    const otherHolder = normalizedHolder(r.holder);
+    if (o.length !== first.length || o.some((x, k) => x.id !== first[k].id || chainOrder(x, first[k]) !== 0 || !sameBytes(x.envelope, first[k].envelope)) || otherHolder.address !== holder.address || otherHolder.outpoint !== holder.outpoint) disputed = true;
   }
   return {
     sat, network: btco.network,
@@ -67,7 +82,7 @@ export function mergeSat(sat: string, reads: SatRead[], depth: number): MergedSa
     observed: first.filter((i) => i.confirmations < depth),
     complete: reads.every((r) => r.complete),
     disputed,
-    holder: reads[0].holder ?? null,
+    holder, explicitTip,
     indexes: reads.map((r) => r.index),
   };
 }
@@ -400,7 +415,7 @@ interface SatOutcome {
   undetermined?: Publication;
   lacking?: MissingSigner[];
   /** That earlier anchoring publication of another did:og, when it is what leaves ours undecided. */
-  blockedBy?: Publication;
+  blockedBy?: { pub: Publication; lacking: MissingSigner[] };
   takenByOther?: boolean;
   /**
    * Anchoring publications of our Original on this sat, before the point the sat is decided at, that are
@@ -454,7 +469,7 @@ function anchorOnSat(sat: MergedSat, original: string, c: JudgeContext): { outco
       // signer's log is not supplied through the version an entry names (D22), here or for the other did:og.
       outcome.undetermined = pub;
       outcome.lacking = [...(blocker?.lacking ?? []), ...(judged.incomplete ?? [])];
-      outcome.blockedBy = blocker?.pub;
+      outcome.blockedBy = blocker;
       break;
     }
     outcome.anchor = { pub, judged };
@@ -463,7 +478,34 @@ function anchorOnSat(sat: MergedSat, original: string, c: JudgeContext): { outco
   return { outcome, publications };
 }
 
-async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered): Promise<Report> {
+/** Report-only continuation; does not change the first-decision scan for anchor selection. */
+function undecidedCandidates(
+  { outcome, publications }: { outcome: SatOutcome; publications: Publication[] },
+  before: Position, original: string, c: JudgeContext, budget: BuyerClassificationBudget,
+): Array<{ pub: Publication; lacking: readonly MissingSigner[] }> | null {
+  const first = outcome.undetermined;
+  if (!first || chainOrder(first.final, before) >= 0) return [];
+  function* later(): Generator<Publication> {
+    for (let i = publications.indexOf(first!) + 1; i < publications.length; ++i) {
+      const pub = publications[i];
+      if (chainOrder(pub.final, before) >= 0) break;
+      yield pub;
+    }
+  }
+  return continueBuyerClassification(
+    { pub: first, lacking: outcome.lacking ?? [] },
+    outcome.blockedBy?.lacking ?? [],
+    later(),
+    (pub) => {
+      const judged = judge(pub, undefined, { ...c, sat: outcome.sat.sat });
+      return !judged.ok ? { state: "excluded" } :
+        { state: judged.original === original ? "same" : "other", missing: judged.incomplete ?? [] };
+    },
+    budget,
+  );
+}
+
+async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options?: BuyerVerificationOptions): Promise<BuyerVerificationResult> {
   // The prior format (T14-085): reveal transactions whose envelopes carry no og metaprotocol.
   const txs = evidence.inputs.filter((i) => i.kind === "transaction");
   if (txs.length) {
@@ -478,7 +520,7 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered): Promis
           const method = isJsonObject(g) && isJsonObject(g.parameters) ? g.parameters.method : undefined;
           if (typeof method === "string" && method !== OG_METHOD) {
             // The log's method value is not this draft's, and its inscriptions carry no og metaprotocol (P14.1, P9.31).
-            return unsupportedReport(evidence);
+            return verifiedBuyerReport(unsupportedReport(evidence));
           }
         }
       }
@@ -487,7 +529,13 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered): Promis
   const network = evidence.network ?? null;
   const depth = evidence.depth ?? 1;
   const groups = new Map<string, SatRead[]>();
-  for (const r of [...(evidence.sats ?? []), ...satReadsFromInputs(evidence, gathered)]) groups.set(r.sat, [...(groups.get(r.sat) ?? []), r]);
+  for (const r of [...(evidence.sats ?? []), ...satReadsFromInputs(evidence, gathered)]) {
+    if (r.tip && (!evidence.tip || !sameTip(r.tip, evidence.tip))) {
+      gathered.invalidInputs.push({ source: r.index, error: new OgRuleError("P7.17", "SAT_READ_TIP", "the sat-read is not at the evidence set's tip") });
+      continue;
+    }
+    groups.set(r.sat, [...(groups.get(r.sat) ?? []), r]);
+  }
   const merged = new Map<string, MergedSat>();
   for (const [sat, reads] of groups) {
     const m = mergeSat(sat, reads, depth);
@@ -549,7 +597,7 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered): Promis
     // P7.18 (T7-076): a missing target, or no entry at all, is incomplete unless something failed.
     const outcome = outcomeOf(a);
     a.outcome = outcome === "verified" && report.diagnostics.some((d) => d.code === "target-missing") ? "incomplete" : outcome;
-    return report;
+    return verifiedBuyerReport(report);
   }
 
   // Follow the anchoring sat's publications that extend the head (P9.13, P9.36).
@@ -644,6 +692,22 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered): Promis
     const n = evidence.tip ? evidence.tip.height - pub.final.height + 1 : pub.final.confirmations;
     if (n < OG_LIMITS.transferDepth) diagnostics.push({ code: "insufficient-depth", rule: "P7.22", item: { kind: "inscription", id: pub.parts[0].id }, reason: `The publication has ${n} confirmations at the tip, fewer than the transfer depth of ${OG_LIMITS.transferDepth}.` });
   }
+  // D24: a named author or editor can share the exact current holder output. Only admitted,
+  // undisputed reads reporting the exact evidence tip support the warning; an address is not enough.
+  const current = stateOf(head.entry);
+  const namedCurrent = new Set([current.author.did, ...(current.asset.editors ?? []).map((grant) => grant.did)]);
+  const admitted = new Map<string, { outpoint: string | null; tip: Tip | null }>();
+  for (const did of namedCurrent) {
+    const parsed = parseBtco(did);
+    const read = merged.get(did);
+    if (did !== anchorSat.sat && parsed?.network === anchorSat.network && read &&
+        readInFullSat(read) && read.explicitTip && evidence.tip && sameTip(read.explicitTip, evidence.tip)) {
+      admitted.set(did, { outpoint: read.holder.outpoint, tip: read.explicitTip });
+    }
+  }
+  diagnostics.push(...signerSatWithHolderWarnings({
+    outpoint: anchorSat.holder.outpoint, tip: anchorSat.explicitTip ?? null,
+  }, admitted));
   const sortedDiagnostics = sortDiagnostics(dedupe(diagnostics));
 
   // Signers relied on (P7.8): did:vh / did:webvh histories as supplied, with their source, when they were
@@ -675,51 +739,71 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered): Promis
     binding: "bound", history: "valid", identity: "complete", authority: "current", state: "current",
     lifecycle: stateOf(head.entry).asset.status, availability, offline: offlineFrom(sortedDiagnostics), bitcoin: "anchored",
   };
+  // D24: report every known undecided earlier publication, without revisiting the chosen anchor.
+  const axes = { outcome: outcomeOf(rest), ...rest };
+  const budget = buyerReportVisitBudget(options?.classificationVisits);
+  // Account for the classification phase itself even when no extra candidates were found.
+  if (!budget.visit()) return unavailableBuyerReport(axes);
+  const classified = [];
+  let completeBuyerClassification = true;
+  for (const candidate of undecided) {
+    if (candidate.outcome.sat.sat === anchorSat.sat) continue;
+    const rows = undecidedCandidates(candidate, at(first), evidence.original!, c, budget);
+    if (rows === null) {
+      completeBuyerClassification = false;
+      break;
+    }
+    for (const { pub, lacking } of rows) {
+      classified.push({
+        sat: candidate.outcome.sat.sat,
+        inscription: pub.parts[0].id,
+        first: pub.parts[0],
+        final: pub.final,
+        missing: sortDiagnostics(lacking.flatMap((m) => missingSignerDiagnostic(m) ?? [])).map((d): MissingAnchorEvidence => {
+          if (d.code === "signer-sat-not-read") return { kind: "sat", id: d.item.id };
+          if (d.code === "signer-version-missing") return { kind: "signer", id: d.item.id, versionId: d.item.versionId };
+          return { kind: "signer", id: d.item.id };
+        }),
+      });
+    }
+  }
+  if (!completeBuyerClassification) return unavailableBuyerReport(axes);
+  const undecidedEarlierAnchors = earlierAnchorReports(classified, { sat: anchorSat.sat, final: at(first) });
   const report: Report = {
     type: "OriginalsVerificationReport",
     profile: OG_METHOD,
     original: evidence.original,
     checkpoint: head.entry.versionId,
     evidence: { inputs: reportInputs(evidence), network, tip: evidence.tip ?? null, depth: evidence.depth ?? null },
-    axes: { outcome: outcomeOf(rest), ...rest },
+    axes,
     entries: labels,
     signers: signerLabels,
     diagnostics: sortedDiagnostics,
     bitcoin: {
       sat: anchorSat.sat,
-      holder: { address: anchorSat.holder, uniqueness },
-      conflictingAnchors, unverifiable, waiting,
+      holder: { ...anchorSat.holder, uniqueness },
+      conflictingAnchors, undecidedEarlierAnchors, unverifiable, waiting,
     },
   };
-  // P9.16 (T9-153): an earlier claim on another sat that is ignored is still shown to a person, beside the report.
-  const unchecked = undecided.filter((o) => o.outcome.sat.sat !== anchorSat.sat && chainOrder(at(o), at(first)) < 0);
-  if (unchecked.length) presentation.set(report, unchecked.map((o) => {
-    const pub = o.outcome.undetermined!;
-    const missing = o.outcome.lacking ?? [];
-    const why = missing.length ? `: ${[...new Set(missing.map(describeMissing))].join("; ")}` : "";
-    return {
-      code: "earlier-claim-unchecked", rule: "P9.16", sat: o.outcome.sat.sat, inscription: pub.parts[0].id, missing,
-      message: `An earlier claim to this Original on sat ${o.outcome.sat.sat} (inscription ${pub.parts[0].id}) could not be checked${why}. It is ignored; if that evidence is supplied and it verifies, it is the anchor instead.`,
-    };
-  }));
-  return report;
+  return verifiedBuyerReport(report);
 }
 
 /**
  * `sat-read` inputs (P14.25, 45dc624): exactly `{network, sat, tip, complete, holder, inscriptions}`,
- * `sat` an integer, `tip` `{height, hash}`, `holder` `{address}` or null, and one
+ * `sat` an integer, `tip` `{height, hash}`, `holder` `{address, outpoint}` or null, and one
  * `{id, height, txIndex, inscriptionIndex, confirmations}` per inscription in chain order, with
  * `confirmations` the tip's height less `height`, plus one. Envelopes are `inscription` inputs
  * (`index:<id>`); an inscription listed without one is unread (P9.35, P5.13). A read that breaks the form,
  * or disagrees with the evidence set's network or tip, is unusable (P7.17).
  */
 function satReadsFromInputs(evidence: EvidenceSet, gathered: Gathered): SatRead[] {
-  const envelopes = new Map(evidence.inputs.filter((i) => i.kind === "inscription").map((i) => [i.source.replace(/^index:/, ""), i.bytes]));
+  const usableDigest = (i: EvidenceSet["inputs"][number]) => i.digest === undefined || resourceDigest(i.bytes) === i.digest;
+  const envelopes = new Map(evidence.inputs.filter((i) => i.kind === "inscription" && usableDigest(i)).map((i) => [i.source.replace(/^index:/, ""), i.bytes]));
   const out: SatRead[] = [];
   const exact = (o: unknown, keys: string[]): o is Record<string, unknown> =>
     isJsonObject(o) && Object.keys(o).length === keys.length && keys.every((k) => k in (o as object));
   for (const i of evidence.inputs) {
-    if (i.kind !== "sat-read") continue;
+    if (i.kind !== "sat-read" || !usableDigest(i)) continue;
     const unusable = (why: string) => gathered.invalidInputs.push({ source: i.source, error: new OgRuleError("P7.17", "SAT_READ_FORM", `the sat-read ${why}`) });
     let r: unknown;
     try {
@@ -730,9 +814,11 @@ function satReadsFromInputs(evidence: EvidenceSet, gathered: Gathered): SatRead[
     }
     if (!exact(r, ["network", "sat", "tip", "complete", "holder", "inscriptions"])) { unusable("does not have exactly network, sat, tip, complete, holder and inscriptions"); continue; }
     const tip = r.tip as { height?: unknown; hash?: unknown };
-    const holder = r.holder as { address?: unknown } | null;
+    const holder = r.holder;
+    const currentHolder = exact(holder, ["address", "outpoint"]) &&
+      (holder.address === null || typeof holder.address === "string") && isOutputOutpoint(holder.outpoint);
     if (typeof r.network !== "string" || !Number.isSafeInteger(r.sat) || (r.sat as number) < 0 || !exact(tip, ["height", "hash"]) || !Number.isSafeInteger(tip.height) || typeof tip.hash !== "string" ||
-      typeof r.complete !== "boolean" || !(holder === null || (exact(holder, ["address"]) && typeof holder.address === "string")) || !Array.isArray(r.inscriptions)) { unusable("has a member of the wrong type"); continue; }
+      typeof r.complete !== "boolean" || !(holder === null || currentHolder) || !Array.isArray(r.inscriptions)) { unusable("has a member of the wrong type"); continue; }
     if (r.network !== evidence.network || !evidence.tip || tip.height !== evidence.tip.height || tip.hash !== evidence.tip.hash) { unusable("is not at the evidence set's network and tip"); continue; }
     const items = r.inscriptions as unknown[];
     const keys = ["id", "height", "txIndex", "inscriptionIndex", "confirmations"];
@@ -740,7 +826,7 @@ function satReadsFromInputs(evidence: EvidenceSet, gathered: Gathered): SatRead[
     if (bad !== undefined) { unusable("lists an inscription whose members or confirmations break the form"); continue; }
     const network = r.network;
     out.push({
-      sat: btcoDid(network, r.sat as number), index: `sat-read:${i.source}`, complete: r.complete, holder: holder?.address as string | null ?? null,
+      sat: btcoDid(network, r.sat as number), index: `sat-read:${i.source}`, complete: r.complete, tip: { height: tip.height as number, hash: tip.hash }, holder: currentHolder ? holder as unknown as SatReadHolder : null,
       inscriptions: (items as Array<{ id: string; height: number; txIndex: number; inscriptionIndex: number; confirmations: number }>).map((x) => {
         const envelope = envelopes.get(x.id);
         return { id: x.id, sat: String(r.sat), height: x.height, txIndex: x.txIndex, inscriptionIndex: x.inscriptionIndex, confirmations: x.confirmations, envelope: envelope ?? new Uint8Array(), unread: !envelope };
@@ -791,28 +877,34 @@ function labelRejectedAnchoring(report: Report, outcomes: Array<{ outcome: SatOu
   if (identity) a.identity = "failed";
 }
 
-/** The diagnostic for one missing signer (P14.25): a did:btco sat, or a did:vh / did:webvh history or version. */
-/**
- * A warning shown beside a report, never a member of the JSON report (P14.25) and never changing it
- * (P9.16, P7.8): an earlier anchoring publication of the Original on another sat that could not be checked.
- */
+/** A warning shown beside a buyer report, derived from its P14.25 evidence items. */
 export interface PresentationWarning {
   code: "earlier-claim-unchecked";
   rule: "P9.16";
   sat: string;
   inscription: string;
-  missing: MissingSigner[];
+  missing: Array<
+    | { did: string; missing: "sat" | "history" }
+    | { did: string; missing: "version"; versionId: string }
+  >;
   message: string;
 }
 
-const presentation = new WeakMap<Report, PresentationWarning[]>();
-
-/** The warnings to show beside this report (T9-153); empty for a report this verifier did not produce. */
 export function presentationWarnings(report: Report): PresentationWarning[] {
-  return presentation.get(report) ?? [];
+  return (report.bitcoin?.undecidedEarlierAnchors ?? []).map(({ sat, inscription, missing: items }) => {
+    const missing = items.map((item): PresentationWarning["missing"][number] =>
+      item.kind === "sat" ? { did: item.id, missing: "sat" } :
+      item.versionId !== undefined ? { did: item.id, missing: "version", versionId: item.versionId } :
+      { did: item.id, missing: "history" });
+    const why = missing.length ? `: ${missing.map(describeMissing).join("; ")}` : "";
+    return {
+      code: "earlier-claim-unchecked", rule: "P9.16", sat, inscription, missing,
+      message: `An earlier claim to this Original on sat ${sat} (inscription ${inscription}) could not be checked${why}. The transfer check fails while it remains unchecked.`,
+    };
+  });
 }
 
-function describeMissing(m: MissingSigner): string {
+function describeMissing(m: PresentationWarning["missing"][number]): string {
   if (m.missing === "sat") return `the sat of ${m.did} is not read in full`;
   if (m.missing === "version") return `no log of ${m.did} supplied holds version ${m.versionId}`;
   return `no log of ${m.did} is supplied`;

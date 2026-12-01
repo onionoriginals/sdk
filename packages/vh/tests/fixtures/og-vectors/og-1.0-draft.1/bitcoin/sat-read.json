@@ -7,7 +7,8 @@
   },
   "complete": true,
   "holder": {
-    "address": "bcrt1p930e7d580b1ac0e6ffa8e4c3593317370139c91891c0cca10e9afaa205"
+    "address": "bcrt1p930e7d580b1ac0e6ffa8e4c3593317370139c91891c0cca10e9afaa205",
+    "outpoint": "53455ef2c9378bbc138bd1264b8ec7cfd50d8bb5bafade2e034c2eca22ddcdc5:0"
   },
   "inscriptions": [
     {

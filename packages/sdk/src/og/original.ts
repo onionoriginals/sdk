@@ -8,7 +8,7 @@
 import type { ProofSigner } from "@originals/vh/crypto";
 import type { JsonObject } from "@originals/vh/json";
 import {
-  OG_LIMITS, btcoDid, transferCheck, buildPublication, isActiveContent, prepareGenesis, prepareNext, resourceDigest, serializeLog, signEntry,
+  OG_LIMITS, btcoDid, buyerTransferResult, buildPublication, isActiveContent, prepareGenesis, prepareNext, resourceDigest, serializeLog, signEntry,
   type BitcoinNetwork, type BodyMode, type Descriptor, type OgEntry, type PublicationPart, type Report, verifyLocalCopy,
 } from "@originals/vh/og";
 import { generateImagePreview } from "../originals/preview.js";
@@ -100,7 +100,7 @@ export function anchoringPublication(entries: OgEntry[], body: Uint8Array | null
  * author's log it holds (the one served at the DID's URL). Never current, and never a report for
  * anyone else; it gates the inscription only.
  */
-export async function checkLocalCopy(entries: OgEntry[], author: AuthorRef, resource: Uint8Array): Promise<{ ok: boolean; report: Report; problems: string[] }> {
+export async function checkLocalCopy(entries: OgEntry[], author: Pick<AuthorRef, "did" | "log">, resource: Uint8Array): Promise<{ ok: boolean; report: Report; problems: string[] }> {
   const enc = new TextEncoder();
   const report = await verifyLocalCopy({
     original: entries[0].state.id as string,
@@ -148,9 +148,10 @@ export function disclosure(input: { name: string; mediaType: string; bytes: numb
  * confirmations; an application that needs that transfer settled checks its depth separately.
  */
 export function describeTransferCheck(report: Report): string {
-  const passes = transferCheck(report);
+  const buyer = buyerTransferResult(report);
+  const unavailable = buyer.status === "unavailable" ? "unavailable: reverify the supplied evidence to obtain buyer classification" : null;
   const lifecycle = "lifecycle" in report.axes && report.axes.lifecycle === "deactivated" ? " The Original is deactivated." : "";
   const shallow = report.diagnostics.filter((d) => d.code === "insufficient-depth").map((d) => d.item.id);
-  const verdict = passes ? "passes" : shallow.length ? `fails: ${shallow.length} publication(s) of the history are fewer than ${OG_LIMITS.transferDepth} blocks deep (${shallow.join(", ")})` : "fails";
+  const verdict = unavailable ?? (buyer.status === "passes" ? "passes" : shallow.length ? `fails: ${shallow.length} publication(s) of the history are fewer than ${OG_LIMITS.transferDepth} blocks deep (${shallow.join(", ")})` : "fails");
   return `Transfer check on the Original's publication history (the anchoring publication and every publication the head depends on at least ${OG_LIMITS.transferDepth} blocks deep): ${verdict}.${lifecycle} It does not check how deep the transaction that last moved the sat is; check that separately if you need the transfer itself settled.`;
 }

@@ -10,3 +10,9 @@ Lifecycle (P7.18, P7.22): the `deactivated/` directory is copied verbatim from m
 
 The keys are test keys: each secret is
 `SHA-256("originals-spec test vector seed: <label>")`. Never use them for anything else.
+
+D24 buyer holder shape: the ordinary `bitcoin/` vector's sat read, evidence set,
+and expected report are copied verbatim from spec PR #102
+`c264f89aa87c40501875490691f53292c84331f7`. Its inscriptions, signer history,
+and chain index data are unchanged. This repin does not adopt the separate D23
+bundle rename in the other SDK vectors.

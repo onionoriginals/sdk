@@ -10,7 +10,7 @@ import { OriginalsError } from "../errors.js";
 import { isJsonObject, parseJsonLines, type JsonValue } from "../json/index.js";
 import { checkLogStructure, parseLogFile, resourceDigest, versionNumber, isDeactivation, type OgEntry } from "./log.js";
 import { ASSET_LOG_NAME, MANIFEST_NAME, readManifest, readPackageZip, signerDirectory, type Manifest } from "./package.js";
-import { offlineFrom, outcomeOf, reportInputs, sortDiagnostics, type Axes, type Diagnostic, type EntryAuthority, type EntryLabel, type EvidenceInput, type EvidenceSet, type Report, type SignerLabel } from "./report.js";
+import { offlineFrom, outcomeOf, reportInputs, requireVerificationReport, sortDiagnostics, verifiedBuyerReport, type Axes, type BuyerVerificationResult, type Diagnostic, type EntryAuthority, type EntryLabel, type EvidenceInput, type EvidenceSet, type Report, type SignerLabel } from "./report.js";
 import { OG_METHOD, OgRuleError } from "./rules.js";
 import { byCodePoint, checkBinding, latestVersion, listsKey, lookupVersion, verifySignerLog, type SignerHistory, type SignerVersion } from "./signers.js";
 import { advance, checkTransition, genesisContext, isAnchoringEntry, isEditorEntry, signerMethodOf, stateOf, type BranchContext, type SignerRef } from "./state.js";
@@ -415,7 +415,12 @@ export function unsupportedReport(evidence: EvidenceSet): Report {
 }
 
 /** The anchored path (P9.10–P9.36), registered by `bitcoin.ts`. */
-export type AnchoredEvaluator = (evidence: EvidenceSet, gathered: Gathered) => Promise<Report>;
+export interface BuyerVerificationOptions {
+  /** @internal A lower local work cap; never increases the SDK’s default ceiling. */
+  classificationVisits?: number;
+}
+
+export type AnchoredEvaluator = (evidence: EvidenceSet, gathered: Gathered, options?: BuyerVerificationOptions) => Promise<BuyerVerificationResult>;
 let anchoredEvaluator: AnchoredEvaluator | undefined;
 export function registerAnchoredEvaluator(f: AnchoredEvaluator): void {
   anchoredEvaluator = f;
@@ -426,18 +431,23 @@ export const hasBitcoinInput = (e: EvidenceSet) => !!e.network || (e.sats?.lengt
 
 /** Verify an Original from exactly this evidence set (P7.17). */
 export async function verifyOriginal(evidence: EvidenceSet): Promise<Report> {
+  return requireVerificationReport(await verifyOriginalForBuyer(evidence));
+}
+
+/** Verify supplied evidence for a buyer; budget exhaustion never emits a partial report. */
+export async function verifyOriginalForBuyer(evidence: EvidenceSet, options?: BuyerVerificationOptions): Promise<BuyerVerificationResult> {
   const gathered = gather(evidence);
-  for (const t of evidence.inputs) if (t.kind === "transaction" && anchoredEvaluator) return anchoredEvaluator(evidence, gathered);
+  for (const t of evidence.inputs) if (t.kind === "transaction" && anchoredEvaluator) return anchoredEvaluator(evidence, gathered, options);
   for (const copy of gathered.copies) {
     const m = genesisMethod(copy);
-    if (m !== undefined && m !== OG_METHOD) return unsupportedReport(evidence);
+    if (m !== undefined && m !== OG_METHOD) return verifiedBuyerReport(unsupportedReport(evidence));
   }
-  if (gathered.unsupported) return unsupportedReport(evidence);
+  if (gathered.unsupported) return verifiedBuyerReport(unsupportedReport(evidence));
   if (evidence.inputs.some((i) => i.kind === "inscription" || i.kind === "sat-read") || (evidence.sats?.length ?? 0) > 0) {
     if (!anchoredEvaluator) throw new OriginalsError("unsupported-profile", "BITCOIN_UNAVAILABLE", "the Bitcoin verifier is not loaded");
-    return anchoredEvaluator(evidence, gathered);
+    return anchoredEvaluator(evidence, gathered, options);
   }
-  return verifyOffChain(evidence, gathered, { bitcoinRead: hasBitcoinInput(evidence) });
+  return verifiedBuyerReport(await verifyOffChain(evidence, gathered, { bitcoinRead: hasBitcoinInput(evidence) }));
 }
 
 /**

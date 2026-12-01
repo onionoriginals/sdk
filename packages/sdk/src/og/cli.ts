@@ -7,6 +7,7 @@
  *   originals-og keygen --out <key file>
  *   originals-og anchor <author|prepare|fund|broadcast|verify|run> --state <dir> --key <key file> --network <mainnet|signet|regtest> [options]
  *   originals-og alias <inspect|unsigned|verify> --bundle <bundle.zip> [options]
+ *   originals-og buyer --original <did:og> --sat <did:btco> --expected-outpoint <txid:vout> [--read-sats <comma list>] [--signer-logs <comma-separated paths>] [--json]
  *
  * Alias (a did:webvh alias for an existing did:og, from logs signed elsewhere; P3.6, P14.29). Takes no key,
  * signs nothing, writes nothing and reads no network; a verified check is not a hosted alias:
@@ -31,10 +32,11 @@
  */
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
-import type { BitcoinNetwork, BodyMode } from "@originals/vh/og";
+import { parseBtco, presentationWarnings, type BitcoinNetwork, type BodyMode } from "@originals/vh/og";
 import { CoreRpcBackend, EsploraBackend, MEMPOOL_SPACE, ORD_EXPLORER, OrdExplorer, type ChainBackend } from "./chain.js";
 import { generateKeyFile } from "./keys.js";
 import { stepAuthor, stepBroadcast, stepFund, stepPrepare, stepVerify, type Ctx } from "./anchor.js";
+import { checkBuyer, type BuyerCheck } from "./buyer.js";
 import { aliasSigningRequest, bundleEvidence, checkBundleAlias, describeAliasCheck, inspectBundle } from "./alias.js";
 
 function args(argv: string[]): { positional: string[]; flags: Map<string, string | true> } {
@@ -86,8 +88,9 @@ export async function main(argv: string[]): Promise<number> {
     return 0;
   }
   if (command === "alias") return aliasCommand(step, flags);
+  if (command === "buyer") return buyerCommand(flags);
   if (command !== "anchor" || !step) {
-    console.error("usage: originals-og keygen --out <file> | originals-og anchor <author|prepare|fund|broadcast|verify|run> --state <dir> --key <file> --network <network> ... | originals-og alias <inspect|unsigned|verify> --bundle <zip> ...");
+    console.error("usage: originals-og keygen --out <file> | originals-og buyer --original <did:og> --sat <did:btco> --expected-outpoint <txid:vout> ... | originals-og anchor <author|prepare|fund|broadcast|verify|run> --state <dir> --key <file> --network <network> ... | originals-og alias <inspect|unsigned|verify> --bundle <zip> ...");
     return 2;
   }
   const network = need(flags, "network") as BitcoinNetwork;
@@ -105,6 +108,7 @@ export async function main(argv: string[]): Promise<number> {
         if (yes && network !== "mainnet") return true;
         return answers.confirm(q);
       },
+      confirmRouteWarning: (q) => answers.confirm(q),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     },
     pollMs: Number(flags.get("poll-ms") ?? 15_000),
@@ -134,6 +138,54 @@ export async function main(argv: string[]): Promise<number> {
   } finally {
     answers.close();
   }
+}
+
+/** Read-only buyer path. Exit zero requires both the history policy and exact purchase output. */
+export async function buyerCommand(
+  flags: Map<string, string | true>,
+  out: (line: string) => void = (l) => console.log(l),
+  openBackends: typeof backendsFrom = backendsFrom,
+): Promise<number> {
+  const sat = need(flags, "sat");
+  const parsed = parseBtco(sat);
+  if (!parsed) throw new Error("--sat must be a canonical did:btco");
+  const list = (name: string): string[] => flags.has(name) ? need(flags, name).split(",") : [];
+  const result = await checkBuyer({
+    original: need(flags, "original"),
+    sat,
+    expectedOutpoint: need(flags, "expected-outpoint"),
+    extraSats: list("read-sats"),
+    signerHistories: list("signer-logs").map((path, index) => ({
+      kind: "signer-history", source: `supplied-signer:${index + 1}`, bytes: new Uint8Array(readFileSync(path)),
+    })),
+    ...openBackends(flags, parsed.network),
+  });
+  out(flags.get("json") === true ? JSON.stringify(result, null, 2) : describeBuyerCheck(result));
+  return result.publicationHistory.status === "passes" && result.purchaseOutput.result === "matches" ? 0 : 1;
+}
+
+export function describeBuyerCheck(result: BuyerCheck): string {
+  const history = result.publicationHistory;
+  const output = result.purchaseOutput;
+  const lifecycle = result.report && "lifecycle" in result.report.axes && result.report.axes.lifecycle === "deactivated"
+    ? "\nThe Original is deactivated." : "";
+  const bitcoin = result.report?.bitcoin;
+  const warnings = [
+    ...result.signerWarnings.map((did) => `Warning: signer ${did} shares the holder output.`),
+    ...(result.report ? presentationWarnings(result.report).map((w) => w.message) : []),
+    ...(bitcoin?.unverifiable ?? []).map((u) => `Unverifiable publication: ${u.inscription}.`),
+    ...(bitcoin?.waiting ?? []).map((w) => `Waiting publication: ${w.inscription}.`),
+  ];
+  return [
+    `Publication history: ${history.status}${history.status === "unavailable" ? ` (${history.reason})` : ""}.${lifecycle}`,
+    `Expected purchase output: ${output.result}${"reason" in output ? ` (${output.reason})` : ""}.`,
+    ...(bitcoin ? [
+      `Observed holder output: ${bitcoin.holder.outpoint ?? "not observed"}; holder uniqueness: ${JSON.stringify(bitcoin.holder.uniqueness)}.`,
+    ] : []),
+    ...(history.status === "passes" || history.status === "fails" ? [] : ["No purchase report was produced when classification was unavailable."]),
+    "These checks do not establish settlement of the transfer transaction or completeness beyond the supplied reads.",
+    ...warnings,
+  ].filter(Boolean).join("\n");
 }
 
 /** `originals-og alias …`: read-only, key-free checks of a did:webvh alias for an existing did:og (alias.ts). */
