@@ -692,8 +692,9 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options
     const n = evidence.tip ? evidence.tip.height - pub.final.height + 1 : pub.final.confirmations;
     if (n < OG_LIMITS.transferDepth) diagnostics.push({ code: "insufficient-depth", rule: "P7.22", item: { kind: "inscription", id: pub.parts[0].id }, reason: `The publication has ${n} confirmations at the tip, fewer than the transfer depth of ${OG_LIMITS.transferDepth}.` });
   }
-  // D24: a named author or editor can share the exact current holder output. Only admitted,
-  // undisputed reads reporting the exact evidence tip support the warning; an address is not enough.
+  // D24, P5.13: a named author or editor can share the exact current holder output. Two undisputed
+  // reads at the exact evidence tip naming the same outpoint are enough; an address is not. The
+  // holder comes from the read itself, so the signer sat's inscription history need not be complete.
   const current = stateOf(head.entry);
   const namedCurrent = new Set([current.author.did, ...(current.asset.editors ?? []).map((grant) => grant.did)]);
   const admitted = new Map<string, { outpoint: string | null; tip: Tip | null }>();
@@ -701,7 +702,7 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options
     const parsed = parseBtco(did);
     const read = merged.get(did);
     if (did !== anchorSat.sat && parsed?.network === anchorSat.network && read &&
-        readInFullSat(read) && read.explicitTip && evidence.tip && sameTip(read.explicitTip, evidence.tip)) {
+        !read.disputed && read.explicitTip && evidence.tip && sameTip(read.explicitTip, evidence.tip)) {
       admitted.set(did, { outpoint: read.holder.outpoint, tip: read.explicitTip });
     }
   }

@@ -108,7 +108,8 @@ export async function main(argv: string[]): Promise<number> {
         if (yes && network !== "mainnet") return true;
         return answers.confirm(q);
       },
-      confirmRouteWarning: (q) => answers.confirm(q),
+      // D24: never answered by --yes or by a line typed before the warning was shown.
+      confirmRouteWarning: (q) => answers.confirm(q, { fresh: true }),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     },
     pollMs: Number(flags.get("poll-ms") ?? 15_000),
@@ -218,7 +219,8 @@ export async function aliasCommand(step: string | undefined, flags: Map<string, 
  * waiting (for the funding output, say) are kept for the next question, and the end of input is a
  * "no", never an error. On mainnet every answer has to be typed at a terminal after its question is
  * shown: piped input and lines typed ahead are refused, so nothing confirms a mainnet broadcast but a
- * person reading the question.
+ * person reading the question. A question asked with `{fresh: true}` (a routing warning, P5.13) gets
+ * the same treatment on every network: only a line typed after it is shown can answer it.
  */
 export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }, output: NodeJS.WritableStream, options: { mainnet: boolean }) {
   const rl = createInterface({ input, terminal: false });
@@ -238,12 +240,12 @@ export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }
     waiting = undefined;
   });
   return {
-    async confirm(question: string): Promise<boolean> {
+    async confirm(question: string, ask: { fresh?: boolean } = {}): Promise<boolean> {
       if (options.mainnet && !input.isTTY) {
         output.write(`${question}\nOn mainnet the answer has to be typed at a terminal; standard input is not one, so this is a no.\n`);
         return false;
       }
-      if (options.mainnet) queued.length = 0; // typed ahead of the question: not an answer to it
+      if (options.mainnet || ask.fresh) queued.length = 0; // typed ahead of the question: not an answer to it
       output.write(`${question} Type "yes" to continue: `);
       const line = queued.length > 0 ? queued.shift()! : ended ? null : await new Promise<string | null>((r) => { waiting = r; });
       if (line === null) output.write("\n(no answer: input ended)\n");

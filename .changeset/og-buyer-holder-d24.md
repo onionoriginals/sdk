@@ -3,6 +3,15 @@
 "@originals/sdk": minor
 ---
 
-did:og on Bitcoin, following spec #102 (D24): a sat read's and report's holder now carries the output (`{address, outpoint}`), and a known signer sat sharing the holder's output gets a diagnostic. An undecided earlier anchoring publication on the same sat now fails the transfer check. `@originals/vh/og` adds `verifyOriginalForBuyer` and buyer classification with a visit budget; when the budget runs out the result is unavailable, never a partial report. `@originals/sdk/og` adds `checkBuyer` and `originals-og buyer`. Before broadcasting, the anchoring command reads the final route: unknown routing stops, and a known same-output warning needs its own explicit confirmation.
+did:og on Bitcoin, following spec #102 (D24).
 
-Type changes in `@originals/vh/og`: `MergedSat.holder`, `SatRead.holder`, `PresentationWarning.missing`, `blockedBy` and `AnchoredEvaluator` have new shapes.
+- **Holder output.** A sat read and a report's holder now carry the output as `{address, outpoint}`. When two reads at the evidence tip put a named did:btco author or editor sat in the same output as the anchoring sat, the report includes a `signer-sat-with-holder` diagnostic (P5.13). It fails neither check.
+- **Earlier anchors.** An earlier anchoring publication of the same Original on another sat that cannot be decided now fails the transfer check. The default check is unchanged.
+- **Buyers.** `@originals/vh/og` adds `verifyOriginalForBuyer` and buyer classification with a visit budget. `@originals/sdk/og` adds `checkBuyer` and `originals-og buyer`. When the budget runs out, the result is unavailable: there is no partial report and no new report status.
+- **Writer.** Before broadcasting, `originals-og anchor` checks where the final transaction sends each did:btco signer's sat. If that routing can't be established, it stops. A known shared output needs a separate confirmation, typed after the warning is shown; `--yes` and earlier input never give it. A commit that an earlier SDK version submitted is never continued by this version.
+
+Changes existing callers may notice:
+
+- `@originals/vh/og` types: `MergedSat.holder`, `SatRead.holder`, `PresentationWarning.missing`, `blockedBy` and `AnchoredEvaluator` have new shapes.
+- `verifyOriginal` throws `BuyerVerificationUnavailableError` when the earlier claims supplied exceed the buyer classification budget.
+- `@originals/sdk/og`: `OrdExplorer.output()` may return `inscriptions: null`. `readSatEvidence()` returns the new holder shape. `describeTransferCheck()` on a report stored before this version says `unavailable` until the Original is verified again.

@@ -290,7 +290,13 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
   const observedCommit = samePlan && isObserved(await ctx.chain.txConfirmations(first));
   const requireFreshRouting = () => new Error("the previously observed commit is no longer observed; rerun broadcast for a fresh routing check");
   if (!observedCommit) {
-    if (s.broadcast?.length && !samePlan) throw new Error("cannot replace a previously submitted route");
+    if (s.broadcast?.length && !samePlan) {
+      // P5.13, D24: a route submitted without this version's routing check has unknown routing, so this
+      // version never continues it; finishing it is left to the version that submitted it.
+      throw new Error(s.routeApproval === undefined
+        ? "this anchor's commit was submitted by an earlier SDK version without a final-route check; finish it with that version, or start a new anchor"
+        : "cannot replace a previously submitted route");
+    }
     parts ??= await readPublication();
     prepareFinalRoute({ ...route, expectedEnvelopes: parts.map((part) => part.envelope) });
     const read = () => readFinalRoute(route, prepared, ctx.chain, ctx.ord).catch((error) => {

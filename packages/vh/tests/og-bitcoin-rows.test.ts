@@ -130,6 +130,11 @@ describe('anchoring (P9.10, P9.16, P9.18)', () => {
       anchorRead, { ...signerRead, holder: { address: null, outpoint: `${"b".repeat(64)}:0` } },
     ] });
     expect(separate.diagnostics.some(({ code }) => code === "signer-sat-with-holder")).toBe(false);
+    // P5.13: the warning needs the two holder outpoints only, not the signer sat's full inscription list.
+    const partial = await verifyOriginal({ ...evidence, sats: [anchorRead, { ...signerRead, complete: false }] });
+    expect(partial.diagnostics.filter(({ code }) => code === "signer-sat-with-holder")).toEqual([
+      expect.objectContaining({ rule: "P5.13", item: { kind: "sat", id: namedEditor } }),
+    ]);
   });
 
   test('T9-074: an Originals index trusted through block N establishes uniqueness through N only', async () => {

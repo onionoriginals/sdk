@@ -68,4 +68,21 @@ describe('confirmations', () => {
     expect(await r).toBe(true);
     a.close();
   });
+
+  test('a routing warning ignores lines typed ahead of it, on every network (D24, P5.13)', async () => {
+    const s = streams(false);
+    const a = confirmations(s.input, s.output, { mainnet: false });
+    s.input.write('yes\n');
+    await tick();
+    const warning = a.confirm('Confirm this exact routing despite the warning?', { fresh: true });
+    s.input.end();
+    expect(await warning).toBe(false);
+    const s2 = streams(false);
+    const b = confirmations(s2.input, s2.output, { mainnet: false });
+    const asked = b.confirm('Confirm this exact routing despite the warning?', { fresh: true });
+    s2.input.write('yes\n');
+    expect(await asked).toBe(true);
+    a.close();
+    b.close();
+  });
 });

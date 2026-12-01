@@ -499,6 +499,24 @@ describe('broadcast (P9.18, P9.6)', () => {
     }
   });
 
+  test('P5.13: a commit an earlier version submitted without a route check is never continued', async () => {
+    const { dir, keyFile } = await signedState();
+    try {
+      const sent: string[] = [];
+      await stepBroadcast(ctxOf(dir, keyFile, chainWith(() => null, sent), []));
+      const state = loadState(dir, 'regtest');
+      const [commit] = state.signed!.txids;
+      delete state.routeApproval; // as an earlier SDK version saved it
+      saveState(dir, state);
+      sent.length = 0;
+      await expect(stepBroadcast(ctxOf(dir, keyFile, chainWith((txid) => txid === commit ? 1 : null, sent), [])))
+        .rejects.toThrow(/earlier SDK version without a final-route check/);
+      expect(sent).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('T9-127: a rebroadcast sends the same transactions; no entry is re-signed or rebased', async () => {
     const { dir, keyFile } = await signedState();
     try {

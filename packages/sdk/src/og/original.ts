@@ -100,7 +100,7 @@ export function anchoringPublication(entries: OgEntry[], body: Uint8Array | null
  * author's log it holds (the one served at the DID's URL). Never current, and never a report for
  * anyone else; it gates the inscription only.
  */
-export async function checkLocalCopy(entries: OgEntry[], author: Pick<AuthorRef, "did" | "log">, resource: Uint8Array): Promise<{ ok: boolean; report: Report; problems: string[] }> {
+export async function checkLocalCopy(entries: OgEntry[], author: AuthorRef | Pick<AuthorRef, "did" | "log">, resource: Uint8Array): Promise<{ ok: boolean; report: Report; problems: string[] }> {
   const enc = new TextEncoder();
   const report = await verifyLocalCopy({
     original: entries[0].state.id as string,
