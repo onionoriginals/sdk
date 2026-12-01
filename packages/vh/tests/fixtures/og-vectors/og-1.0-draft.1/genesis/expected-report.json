@@ -32,6 +32,7 @@
     "identity": "complete",
     "authority": "current",
     "state": "valid-as-of",
+    "lifecycle": "active",
     "availability": "complete",
     "offline": "self-contained",
     "bitcoin": "not-read"
