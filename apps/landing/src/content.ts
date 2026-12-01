@@ -42,7 +42,7 @@ export const site = {
    * was written, 30 November 2026), so a plain install gives a developer the
    * released SDK. Never `@next`: that tag still points at 3.0.0-next.1, an old
    * pre-release with no `./og` export. `developers.versionNote` names the
-   * version this page runs, read from packages/sdk/package.json, so it follows
+   * version this page is built from, read from packages/sdk/package.json, so it follows
    * each release with no edit here; install-line-honesty.test.ts checks both.
    */
   install: 'npm install @originals/sdk'
@@ -823,7 +823,7 @@ export const developers = {
   sdkNote:
     'This page uses @originals/sdk, available under the MIT license.',
   versionNote:
-    `This page runs @originals/sdk ${sdkVersion}. \`npm install @originals/sdk\` installs the latest release from npm. Don’t use the \`next\` tag: it points at an old 3.0 pre-release.`,
+    `This page is built from the @originals/sdk source, versioned ${sdkVersion} (it can include changes not yet released). \`npm install @originals/sdk\` installs the latest release from npm. Don’t use the \`next\` tag: it points at an old 3.0 pre-release.`,
   docsLink: {
     label: 'Quickstart and docs on GitHub',
     href: 'https://github.com/onionoriginals/sdk#readme'

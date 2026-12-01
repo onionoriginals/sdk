@@ -1,6 +1,6 @@
 # Existing owner Original: clean-browser mainnet acceptance
 
-> **Superseded.** This acceptance ran on the 3.0 line, before `@originals/sdk` 6.2.0 (`onionoriginals/sdk@1e42d3cc`, 25 November 2026). Originals written then are in an encoding 6.x no longer verifies (`packages/sdk/CHANGELOG.md`, 6.0.0), and the `@next` install line it mentions is gone: install `@originals/sdk` untagged. Kept as a historical record.
+> **Superseded.** This acceptance ran on the SDK 4.0.0 deployment, checking an Original made with SDK 3 (did:cel). `@originals/sdk` 5.0.0 removed did:cel and the CEL 3 format (`packages/sdk/CHANGELOG.md`, 5.0.0), so that Original does not verify under 5.x or 6.x, and the `@next` install line it mentions is gone: install `@originals/sdk` untagged. 6.2.0 (`onionoriginals/sdk@1e42d3cc`, 25 November 2026) was the latest release when this note was added. Kept as a historical record.
 
 **PASS** for the shared #525/#527/#540 cold-start acceptance requirement on
 October 4, 2026 UTC (October 3 in Vancouver). The owner’s existing September 7

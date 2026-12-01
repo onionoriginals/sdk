@@ -21,8 +21,8 @@ describe('install line names the version the page actually describes', () => {
     expect(site.install).not.toContain('@next');
   });
 
-  test('the note names the SDK version this page runs, and says the install is the latest release', () => {
-    expect(developers.versionNote).toContain(`@originals/sdk ${sdk.version}`);
+  test('the note names the SDK version this page is built from, and says the install is the latest release', () => {
+    expect(developers.versionNote).toContain(`versioned ${sdk.version}`);
     expect(developers.versionNote.toLowerCase()).toContain('latest release');
     expect(developers.versionNote).toContain('`next`');
   });
