@@ -30,6 +30,7 @@
  *                                 history meets the transfer check's depth, P7.22; the sat transfer is not checked)
  *   --yes                         do not ask before signing (never used for mainnet by default)
  */
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { parseBtco, presentationWarnings, type BitcoinNetwork, type BodyMode } from "@originals/vh/og";
@@ -108,8 +109,9 @@ export async function main(argv: string[]): Promise<number> {
         if (yes && network !== "mainnet") return true;
         return answers.confirm(q);
       },
-      // D24: never answered by --yes or by a line typed before the warning was shown.
-      confirmRouteWarning: (q) => answers.confirm(q, { fresh: true }),
+      // D24: never answered by --yes or by anything typed before the warning was shown. A terminal holds
+      // an unfinished line until Enter, so only a code printed with the warning can confirm it.
+      confirmRouteWarning: (q) => answers.confirm(q, { fresh: true, expect: randomBytes(3).toString("hex") }),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     },
     pollMs: Number(flags.get("poll-ms") ?? 15_000),
@@ -220,7 +222,8 @@ export async function aliasCommand(step: string | undefined, flags: Map<string, 
  * "no", never an error. On mainnet every answer has to be typed at a terminal after its question is
  * shown: piped input and lines typed ahead are refused, so nothing confirms a mainnet broadcast but a
  * person reading the question. A question asked with `{fresh: true}` (a routing warning, P5.13) gets
- * the same treatment on every network: only a line typed after it is shown can answer it.
+ * the same treatment on every network. With `expect`, only that exact text answers it: a code printed
+ * with the question cannot have been typed before it, even at a terminal that holds an unfinished line.
  */
 export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }, output: NodeJS.WritableStream, options: { mainnet: boolean }) {
   const rl = createInterface({ input, terminal: false });
@@ -233,7 +236,7 @@ export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }
   let skipPartial = false;
   input.on("data", (chunk: Buffer | string) => {
     const text = String(chunk);
-    const nl = text.lastIndexOf("\n");
+    const nl = Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r"));
     partial = nl === -1 ? partial || text.length > 0 : nl < text.length - 1;
   });
   rl.on("line", (line) => {
@@ -254,7 +257,7 @@ export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }
     waiting = undefined;
   });
   return {
-    async confirm(question: string, ask: { fresh?: boolean } = {}): Promise<boolean> {
+    async confirm(question: string, ask: { fresh?: boolean; expect?: string } = {}): Promise<boolean> {
       if (options.mainnet && !input.isTTY) {
         output.write(`${question}\nOn mainnet the answer has to be typed at a terminal; standard input is not one, so this is a no.\n`);
         return false;
@@ -264,10 +267,11 @@ export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }
         queued.length = 0;
         skipPartial = partial;
       }
-      output.write(`${question} Type "yes" to continue: `);
+      const expected = ask.expect ?? "yes";
+      output.write(`${question} Type "${expected}" to continue: `);
       const line = queued.length > 0 ? queued.shift()! : ended ? null : await new Promise<string | null>((r) => { waiting = r; });
       if (line === null) output.write("\n(no answer: input ended)\n");
-      return line?.trim() === "yes";
+      return line?.trim() === expected;
     },
     close: () => rl.close(),
   };

@@ -109,4 +109,30 @@ describe('confirmations', () => {
     expect(await warning).toBe(true);
     a.close();
   });
+
+  test('a routing warning with a code accepts only that code, never "yes" (D24)', async () => {
+    const s = streams(true);
+    const a = confirmations(s.input, s.output, { mainnet: true });
+    const first = a.confirm('Confirm this exact routing despite the warning?', { fresh: true, expect: 'c0ffee' });
+    s.input.write('yes\n');
+    expect(await first).toBe(false);
+    const second = a.confirm('Confirm this exact routing despite the warning?', { fresh: true, expect: 'c0ffee' });
+    s.input.write('c0ffee\n');
+    expect(await second).toBe(true);
+    expect(s.text()).toContain('Type "c0ffee" to continue');
+    a.close();
+  });
+
+  test('a carriage return ending typed-ahead input does not swallow the next fresh answer', async () => {
+    const s = streams(false);
+    const a = confirmations(s.input, s.output, { mainnet: false });
+    s.input.write('no\r');
+    await tick();
+    const warning = a.confirm('Confirm?', { fresh: true });
+    s.input.write('\n');
+    await tick();
+    s.input.write('yes\n');
+    expect(await warning).toBe(true);
+    a.close();
+  });
 });
