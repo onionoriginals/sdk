@@ -506,9 +506,12 @@ async function getOrCreateTurnkeySubOrgUnlocked(
     },
   });
 
-  // The SDK exposes the completed command's result fields at the top level.
-  // Reading a versioned activity member breaks when its API version advances.
-  const subOrgId = result.subOrganizationId;
+  // The SDK exposes the completed command's result fields at the top level,
+  // read from the one versioned result member it expects. Since 8.9 it sends a
+  // CREATE_SUB_ORGANIZATION_V8 activity but reads `createSubOrganizationResultV9`,
+  // so a V8 result leaves the top level empty. Fall back to whichever
+  // `createSubOrganizationResultV<n>` member the completed activity carries.
+  const subOrgId = result.subOrganizationId || subOrgIdFromActivity(result);
 
   if (!subOrgId) {
     throw new StructuredError(
@@ -518,4 +521,16 @@ async function getOrCreateTurnkeySubOrgUnlocked(
   }
 
   return subOrgId;
+}
+
+/** The sub-org ID from any versioned create-sub-organization result in a completed activity. */
+function subOrgIdFromActivity(response: unknown): string | undefined {
+  const activityResult = (response as { activity?: { result?: unknown } } | null)?.activity?.result;
+  if (!activityResult || typeof activityResult !== 'object') return undefined;
+  for (const [key, value] of Object.entries(activityResult)) {
+    if (!/^createSubOrganizationResultV\d+$/.test(key) || !value || typeof value !== 'object') continue;
+    const id = (value as { subOrganizationId?: unknown }).subOrganizationId;
+    if (typeof id === 'string' && id) return id;
+  }
+  return undefined;
 }

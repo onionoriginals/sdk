@@ -354,6 +354,53 @@ describe('turnkey-client', () => {
       expect(await getOrCreateTurnkeySubOrg('new@example.com', client)).toBe('v8_sub_org');
     });
 
+    test('reads the new sub-org ID from a V9 response the installed SDK maps itself', async () => {
+      const client = createTurnkeyClient({
+        apiPublicKey: 'test-public-key',
+        apiPrivateKey: 'test-private-key',
+        organizationId: 'parent_org_123',
+      });
+      const api = client.apiClient();
+      const request = mock(async (url: string) => {
+        if (url === '/public/v1/query/list_suborgs') return { organizationIds: [] };
+        if (url === '/public/v1/submit/create_sub_organization') {
+          return {
+            activity: {
+              status: 'ACTIVITY_STATUS_COMPLETED',
+              result: { createSubOrganizationResultV9: { subOrganizationId: 'v9_sub_org' } },
+            },
+          };
+        }
+        throw new Error(`Unexpected Turnkey request: ${url}`);
+      });
+      Object.assign(api, { request });
+      client.apiClient = () => api;
+
+      expect(await getOrCreateTurnkeySubOrg('new@example.com', client)).toBe('v9_sub_org');
+    });
+
+    test('still fails closed when a completed activity carries no sub-org ID', async () => {
+      const client = createTurnkeyClient({
+        apiPublicKey: 'test-public-key',
+        apiPrivateKey: 'test-private-key',
+        organizationId: 'parent_org_123',
+      });
+      const api = client.apiClient();
+      const request = mock(async (url: string) => {
+        if (url === '/public/v1/query/list_suborgs') return { organizationIds: [] };
+        if (url === '/public/v1/submit/create_sub_organization') {
+          return { activity: { status: 'ACTIVITY_STATUS_COMPLETED', result: { otherResult: { subOrganizationId: 'x' } } } };
+        }
+        throw new Error(`Unexpected Turnkey request: ${url}`);
+      });
+      Object.assign(api, { request });
+      client.apiClient = () => api;
+
+      await expect(getOrCreateTurnkeySubOrg('new@example.com', client)).rejects.toMatchObject({
+        code: AUTH_TURNKEY_ERROR_CODES.subOrgCreateFailed,
+      });
+    });
+
     test('creates new sub-org when none exists', async () => {
       const createSubOrganization = mock(() =>
         Promise.resolve({
