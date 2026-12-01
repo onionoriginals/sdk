@@ -355,7 +355,9 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     const r = await committedRefusal();
     expect(r.answer).toMatchObject({ status: "historical-authority", hostHead: r.parent, reason: "key-removed-since" });
     const [kept] = await r.b.refused(r.did);
-    expect(kept).toMatchObject({ versionId: r.x.versionId, line: r.x.line, historicalAuthorityReason: "key-removed-since" });
+    expect(kept).toMatchObject({ versionId: r.x.versionId, line: r.x.line, historicalAuthorityReason: "key-removed-since", blocked: [r.yId] });
+    // Only the submitted entry is refused by the host; its descendant is blocked by that refusal.
+    expect((await r.b.refused(r.did)).map((k) => k.versionId)).toEqual([r.x.versionId]);
     // Preserved in local history, X and what followed it, as a branch; nothing was rewritten.
     const branch = (await r.storeB.getBranches(r.did)).find((log) => log.includes(r.x.line));
     expect(branch).toBeDefined();

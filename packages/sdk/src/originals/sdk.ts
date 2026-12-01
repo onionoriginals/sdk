@@ -372,6 +372,11 @@ export interface RefusedCandidate {
   readonly hostHead: string;
   /** The accepted candidate that carried its change, once reconciled. */
   readonly reconciledAs?: string;
+  /**
+   * Entries committed locally after this one, kept with it on a local branch: blocked by this
+   * refusal, not refused by the host themselves (P6.8, D25). Empty unless the entry was committed.
+   */
+  readonly blocked: string[];
 }
 
 export type SubmitResult =
@@ -2355,7 +2360,13 @@ export class OriginalsSDK {
     }
     const summary = summarize(unsigned, previous);
     const draft: Draft = { kind: "draft", signed: false, original: did, parent: record.parent, entry: unsigned, summary, display: describeEntry(summary), bytes };
-    return { label: "refused", original: did, parent: record.parent, versionId: entry.versionId, entry, line: record.entry, draft, hostHead: record.hostHead,
+    const blocked = new Set<string>();
+    for (const branch of await this.store.getBranches(did)) {
+      const branchLines = lines(branch);
+      const at = branchLines.indexOf(record.entry);
+      if (at >= 0) for (const line of branchLines.slice(at + 1)) blocked.add((JSON.parse(line) as { versionId: string }).versionId);
+    }
+    return { label: "refused", original: did, parent: record.parent, versionId: entry.versionId, entry, line: record.entry, draft, hostHead: record.hostHead, blocked: [...blocked],
       ...(record.historicalAuthorityReason === undefined ? {} : { historicalAuthorityReason: record.historicalAuthorityReason }),
       ...(record.reconciledAs ? { reconciledAs: record.reconciledAs } : {}) };
   }
