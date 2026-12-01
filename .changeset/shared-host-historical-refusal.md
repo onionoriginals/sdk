@@ -1,5 +1,5 @@
 ---
-"@originals/sdk": minor
+"@originals/sdk": major
 "@originals/host": minor
 "@originals/landing": patch
 ---
