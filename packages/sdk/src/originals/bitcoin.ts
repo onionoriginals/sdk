@@ -227,7 +227,7 @@ export class InscriptionClock {
     const onChain = async (h: number) => (await this.fetch(h, budget)).hash.toLowerCase() === this.hashAt(h);
     if (await onChain(top)) return;
     let bad = top;
-    let good = -1;
+    let good: number;
     for (let step = 1; ; step *= 2) {
       const h = Math.max(0, bad - step);
       if (await onChain(h)) {

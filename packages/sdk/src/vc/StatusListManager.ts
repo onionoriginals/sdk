@@ -400,7 +400,7 @@ export class StatusListManager {
       throw new Error(
         `Invalid encoded bitstring: decompression failed or exceeded the ${MAX_DECOMPRESSED_BITSTRING_BYTES}-byte limit: ${
           err instanceof Error ? err.message : String(err)
-        }`
+        }`, { cause: err }
       );
     }
   }

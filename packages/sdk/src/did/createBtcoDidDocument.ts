@@ -45,7 +45,7 @@ export function createBtcoDidDocument(
 	try {
 		canonicalSat = canonicalizeSatoshi(satNumber);
 	} catch (err) {
-		throw new Error(`Invalid satoshi number: ${err instanceof Error ? err.message : String(err)}`);
+		throw new Error(`Invalid satoshi number: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
 	}
 
 	const did = `${getDidPrefix(network)}:${canonicalSat}`;
