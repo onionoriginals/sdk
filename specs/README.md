@@ -23,7 +23,7 @@ The CEL 3 code and documents were deleted in its PR 5.
 | [Data Integrity BIP340 Cryptosuite](https://dcdpr.github.io/data-integrity-schnorr-secp256k1/) | v0.1 draft | `bip340-jcs-2025`. Its draft inconsistencies are recorded as S6 in the plan. |
 | [Data Integrity EdDSA Cryptosuites](https://www.w3.org/TR/vc-di-eddsa/) | W3C Recommendation | `eddsa-jcs-2022`. |
 
-The SDK baseline cited by the Originals spec is `onionoriginals/sdk@00fc683`: the revision behind its SDK compatibility notes (section 1), its replacement plan (section 10) and every SDK source it cites (section 13, S1, S4–S9 and S12–S18). The SDK has since been released as `@originals/sdk` 6.2.0 (`onionoriginals/sdk@1e42d3cc`, 25 November 2026, with `@originals/vh` 0.5.0 and `@originals/host` 0.4.0); later releases are in `packages/sdk/CHANGELOG.md`.
+The SDK baseline cited by the Originals spec is `onionoriginals/sdk@00fc683`: the revision behind its SDK compatibility notes (section 1), its replacement plan (section 10) and the SDK sources it pins (section 13, S1, S4–S9 and S12–S18). The SDK has since been released as `@originals/sdk` 6.2.0 (`onionoriginals/sdk@1e42d3cc`, 25 November 2026, with `@originals/vh` 0.5.0 and `@originals/host` 0.4.0); later releases are in `packages/sdk/CHANGELOG.md`.
 
 ### Provisional choices
 

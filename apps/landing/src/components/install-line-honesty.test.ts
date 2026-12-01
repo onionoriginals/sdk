@@ -8,7 +8,7 @@ import sdk from '../../../../packages/sdk/package.json';
  * developer the released SDK. The `next` tag still points at 3.0.0-next.1, an
  * old pre-release with no `./og` export, so the install line must never use it.
  *
- * The version note names the version this page runs, read from
+ * The version note names the version this page is built from, read from
  * packages/sdk/package.json, so a release (the Version Packages PR) changes it
  * without breaking these checks.
  */
@@ -27,7 +27,7 @@ describe('install line names the version the page actually describes', () => {
     expect(developers.versionNote).toContain('`next`');
   });
 
-  test('the SDK this page runs is at least the first release with the ./og export (6.2.0)', () => {
+  test('the SDK this page is built from is at least the first release with the ./og export (6.2.0)', () => {
     const [major, minor] = sdk.version.split('.').map(Number);
     expect(major > 6 || (major === 6 && minor >= 2)).toBe(true);
   });
