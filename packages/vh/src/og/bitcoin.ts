@@ -748,7 +748,7 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options
   let completeBuyerClassification = true;
   for (const candidate of undecided) {
     if (candidate.outcome.sat.sat === anchorSat.sat) continue;
-    const rows = undecidedCandidates(candidate, at(first), evidence.original!, c, budget);
+    const rows = undecidedCandidates(candidate, at(first), evidence.original, c, budget);
     if (rows === null) {
       completeBuyerClassification = false;
       break;
@@ -826,7 +826,7 @@ function satReadsFromInputs(evidence: EvidenceSet, gathered: Gathered): SatRead[
     if (bad !== undefined) { unusable("lists an inscription whose members or confirmations break the form"); continue; }
     const network = r.network;
     out.push({
-      sat: btcoDid(network, r.sat as number), index: `sat-read:${i.source}`, complete: r.complete, tip: { height: tip.height as number, hash: tip.hash }, holder: currentHolder ? holder as unknown as SatReadHolder : null,
+      sat: btcoDid(network, r.sat as number), index: `sat-read:${i.source}`, complete: r.complete, tip: { height: tip.height, hash: tip.hash }, holder: currentHolder ? holder as unknown as SatReadHolder : null,
       inscriptions: (items as Array<{ id: string; height: number; txIndex: number; inscriptionIndex: number; confirmations: number }>).map((x) => {
         const envelope = envelopes.get(x.id);
         return { id: x.id, sat: String(r.sat), height: x.height, txIndex: x.txIndex, inscriptionIndex: x.inscriptionIndex, confirmations: x.confirmations, envelope: envelope ?? new Uint8Array(), unread: !envelope };

@@ -299,7 +299,7 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
     const observation = await approveFinalRoute({
       read, finalOutpoint: prepared.final,
       previous: samePlan ? s.routeApproval?.observation : undefined,
-      say: (line) => ctx.io.say(line), confirmWarning: ctx.io.confirmRouteWarning,
+      say: (line) => ctx.io.say(line), confirmWarning: async (question) => (await ctx.io.confirmRouteWarning?.(question)) === true,
     });
     s.routeApproval = { plan: prepared.fingerprint, observation };
     saveState(ctx.stateDir, s);

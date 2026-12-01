@@ -22,7 +22,7 @@ class CurrentOutputObservation {
 
   static read(value: unknown): Observation | null {
     if (typeof value !== "object" || value === null || !(#value in value)) return null;
-    return (value as CurrentOutputObservation).#value;
+    return value.#value;
   }
 }
 
