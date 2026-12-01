@@ -1892,6 +1892,19 @@ export class OriginalsSDK {
 
   private readonly signedReports = new WeakMap<SignedCandidate, { log: string; report: OriginalsReport }>();
 
+  /**
+   * One local decision at a time per Original in this SDK: a refusal and a local commit of the same
+   * candidate can never interleave, so a version is never both refused and committed (P6.8).
+   */
+  private readonly decisions = new Map<string, Promise<unknown>>();
+  private exclusive<T>(did: string, fn: () => Promise<T>): Promise<T> {
+    const run = (this.decisions.get(did) ?? Promise.resolve()).then(fn);
+    const settled = run.then(() => undefined, () => undefined);
+    this.decisions.set(did, settled);
+    void settled.then(() => { if (this.decisions.get(did) === settled) this.decisions.delete(did); });
+    return run;
+  }
+
   private requireSigner(signer: OriginalsSigner, original: string): void {
     // Holding evidence is not authority (P8.4): with no usable signer there is nothing to sign with.
     if (typeof signer !== "object" || signer === null || typeof signer.sign !== "function") {
@@ -2152,7 +2165,11 @@ export class OriginalsSDK {
   }
 
   /** Store a verified candidate's new bytes, then replace the log atomically (P6.2). */
-  private async commitCandidate(candidate: SignedCandidate): Promise<CommitResult> {
+  private commitCandidate(candidate: SignedCandidate): Promise<CommitResult> {
+    return this.exclusive(candidate.original, () => this.commitCandidateLocked(candidate));
+  }
+
+  private async commitCandidateLocked(candidate: SignedCandidate): Promise<CommitResult> {
     uncheckedNotKept(candidate, "committed");
     await this.notRefused(candidate.original, candidate.versionId);
     const stored = (await this.store.get(candidate.original))?.log ?? "";
@@ -2183,6 +2200,10 @@ export class OriginalsSDK {
   async submit(candidate: SignedCandidate, host: SharedHost): Promise<SubmitResult> {
     if (candidate?.kind !== "candidate" || typeof candidate.line !== "string") sdkError("invalid-evidence", "INPUT_INVALID", "submit takes a candidate from sign()");
     uncheckedNotKept(candidate, "submitted");
+    return this.exclusive(candidate.original, () => this.submitLocked(candidate, host));
+  }
+
+  private async submitLocked(candidate: SignedCandidate, host: SharedHost): Promise<SubmitResult> {
     const did = candidate.original;
     await this.notRefused(did, candidate.versionId);
     const stored = await this.stored(did);
@@ -2220,13 +2241,20 @@ export class OriginalsSDK {
           || (historical ? hostHead !== candidate.parent : hostHead === candidate.parent)) {
         sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host's refusal of ${candidate.versionId} is inconsistent with its parent`);
       }
+      const record: StoredRefused = { label: "refused", parent: candidate.parent, entry: candidate.line, hostHead,
+        ...(historical ? { historicalAuthorityReason: answer.reason } : {}) };
+      // Already local history and refused for historical authority: not a fork. The host's decision is
+      // kept, so this entry is never submitted again (P6.8); local history is not rewritten.
+      if (committed && historical) {
+        await this.store.putRefused(did, record);
+        await this.store.putPending(did, null);
+        sdkError("unauthorized-key", "CANDIDATE_REFUSED", `${candidate.versionId} is committed locally, but the host refuses it as historically authorized only (${answer.reason}); sync the signer's DID log, and continue from the host's head ${hostHead} (P6.7, P6.8)`, { hostHead, reason: answer.reason });
+      }
       // Already local history: retain that branch, not a refused copy of history (P6.6).
       if (committed) {
         await this.store.putPending(did, null);
         sdkError("fork", "HOST_DIVERGES", `${candidate.versionId} is committed locally but not accepted at the host's head ${hostHead}; sync keeps the host's branch beside local history (P6.6)`, { hostHead });
       }
-      const record: StoredRefused = { label: "refused", parent: candidate.parent, entry: candidate.line, hostHead,
-        ...(historical ? { historicalAuthorityReason: answer.reason } : {}) };
       // Persist the irreversible decision first. If deleting pending fails, pending() suppresses this same entry.
       await this.store.putRefused(did, record);
       await this.store.putPending(did, null);
@@ -2235,10 +2263,13 @@ export class OriginalsSDK {
         ? { status: "historical-authority", hostHead, reason: answer.reason, refused }
         : { status: "stale-parent", hostHead, refused };
     }
+    if (answer.head === candidate.parent) {
+      sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host accepted ${candidate.versionId} but names its parent ${answer.head} as the head`);
+    }
     if (answer.checkpoint !== candidate.versionId) {
       sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host answered for ${answer.checkpoint}, not ${candidate.versionId}`);
     }
-    const original = committed ? await this.get(did) : (await this.commitCandidate(candidate)).original;
+    const original = committed ? await this.get(did) : (await this.commitCandidateLocked(candidate)).original;
     await this.store.putPending(did, null);
     return { status: answer.status, checkpoint: candidate.versionId, hostHead: answer.head, behind: answer.head !== candidate.versionId, original };
   }

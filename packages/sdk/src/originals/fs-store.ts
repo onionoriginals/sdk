@@ -741,7 +741,8 @@ export class FileStore implements OriginalsStore {
     const dir = join(this.dirOf(did), "refused");
     // Under the Original's lock: a concurrent label update cannot be lost between the read and the write.
     return this.track(() => this.serialized(did, async () => {
-      await fs.mkdir(dir, { recursive: true });
+      // The refused/ entry itself must survive power loss, or a first refusal could be retried (P6.8).
+      if (await fs.mkdir(dir, { recursive: true }) !== undefined) await fsyncDir(this.dirOf(did));
       const name = this.didFile(refusedVersionId(refused));
       const existing = await this.readText(join(dir, name));
       if (existing === undefined || (JSON.parse(existing) as StoredRefused).entry === refused.entry) await this.writeAtomically(dir, name, JSON.stringify(refused));

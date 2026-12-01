@@ -332,4 +332,54 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     expect(await env.b.refused(env.did)).toEqual([]);
     expect((await env.b.get(env.did)).checkpoint).toBe(committed.original.checkpoint);
   });
+
+  test("review: a committed entry refused for historical authority is recorded and never sent again (P6.7, P6.8)", async () => {
+    const env = await twoDevices();
+    const mine = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, resource: { bytes: MINE }, author: env.author }), env.signer);
+    const draft = await env.b.prepareEdit(env.did, { parent: env.parent, resource: { bytes: MINE }, author: env.author });
+    await env.b.commit(draft, env.signer);
+    const storedLine = readEvidence((await env.b.package(env.did)).bytes).log.trimEnd().split("\n").at(-1)!;
+    const entry = parseJson(storedLine) as unknown as { versionId: string };
+    const candidate = { ...mine, entry: entry as never, line: storedLine, versionId: entry.versionId };
+    let sent = 0;
+    const historical: SharedHost = {
+      accepted: () => env.host.accepted(),
+      async submit() { sent++; return { status: "historical-authority", head: env.parent, reason: "key-removed-since" }; },
+    };
+    await rejects(env.b.submit(candidate, historical), "unauthorized-key", "CANDIDATE_REFUSED");
+    expect((await env.b.refused(env.did))[0]).toMatchObject({ line: storedLine, historicalAuthorityReason: "key-removed-since" });
+    await rejects(env.b.submit(candidate, historical), "unauthorized-key", "CANDIDATE_REFUSED");
+    expect(sent).toBe(1);
+  });
+
+  test("review: overlapping submits of one candidate never leave it both refused and committed (P6.8)", async () => {
+    const { b, did, parent, author, signer, host } = await twoDevices();
+    const mine = await b.sign(await b.prepareEdit(did, { parent, name: "Harbor, overlapping", author }), signer);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const refusing: SharedHost = {
+      accepted: () => host.accepted(),
+      async submit() { await gate; return { status: "historical-authority", head: parent, reason: "key-removed-since" }; },
+    };
+    const accepting: SharedHost = {
+      accepted: () => host.accepted(),
+      async submit() { return { status: "accepted", checkpoint: mine.versionId, head: mine.versionId }; },
+    };
+    const first = b.submit(mine, refusing);
+    const second = b.submit(mine, accepting);
+    release();
+    const results = await Promise.allSettled([first, second]);
+    expect(results[0].status).toBe("fulfilled");
+    expect(results[1].status).toBe("rejected");
+    expect((await b.get(did)).checkpoint).toBe(parent);
+    expect(await b.refused(did)).toHaveLength(1);
+  });
+
+  test("review: an acceptance naming the candidate's parent as the head is refused, and nothing is committed", async () => {
+    const { b, did, parent, author, signer } = await twoDevices();
+    const candidate = await b.sign(await b.prepareEdit(did, { parent, name: "x", author }), signer);
+    const impossible: SharedHost = { submit: () => Promise.resolve({ status: "accepted", checkpoint: candidate.versionId, head: parent! }), accepted: () => Promise.reject(new Error("unused")) };
+    await rejects(b.submit(candidate, impossible), "invalid-evidence", "HOST_ANSWER_INVALID");
+    expect((await b.get(did)).checkpoint).toBe(parent);
+  });
 });
