@@ -3,16 +3,15 @@ import { site, developers } from '../content';
 import sdk from '../../../../packages/sdk/package.json';
 
 /**
- * npm's `latest` for @originals/sdk is 6.2.0, the release this page runs, so a
- * plain `npm install @originals/sdk` hands a developer the SDK they just watched
- * run. The `next` tag still points at 3.0.0-next.1, an old pre-release with no
- * `./og` export, so the install line must never use it.
+ * npm's `latest` for @originals/sdk is the current release (6.2.0 when this was
+ * written, 30 November 2026), so a plain `npm install @originals/sdk` gives a
+ * developer the released SDK. The `next` tag still points at 3.0.0-next.1, an
+ * old pre-release with no `./og` export, so the install line must never use it.
  *
- * These assertions fail if the install line picks up a tag again, or if the
- * SDK moves to another release without the version note following it.
+ * The version note names the version this page runs, read from
+ * packages/sdk/package.json, so a release (the Version Packages PR) changes it
+ * without breaking these checks.
  */
-const LATEST = '6.2.0';
-
 describe('install line names the version the page actually describes', () => {
   test('the install command is a plain, untagged install of latest', () => {
     expect(site.install.trim()).toBe('npm install @originals/sdk');
@@ -22,13 +21,14 @@ describe('install line names the version the page actually describes', () => {
     expect(site.install).not.toContain('@next');
   });
 
-  test('the page says which release latest is', () => {
-    expect(developers.versionNote).toBeTruthy();
-    expect(developers.versionNote).toContain(LATEST);
-    expect(developers.versionNote.toLowerCase()).toContain('latest');
+  test('the note names the SDK version this page runs, and says the install is the latest release', () => {
+    expect(developers.versionNote).toContain(`@originals/sdk ${sdk.version}`);
+    expect(developers.versionNote.toLowerCase()).toContain('latest release');
+    expect(developers.versionNote).toContain('`next`');
   });
 
-  test('the release the note names is the SDK this page runs', () => {
-    expect(sdk.version).toBe(LATEST);
+  test('the SDK this page runs is at least the first release with the ./og export (6.2.0)', () => {
+    const [major, minor] = sdk.version.split('.').map(Number);
+    expect(major > 6 || (major === 6 && minor >= 2)).toBe(true);
   });
 });
