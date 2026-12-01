@@ -20,7 +20,7 @@
   },
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit -p .",
+    "typecheck": "tsc --noEmit -p . && tsc -p examples",
     "test": "bun test tests/",
     "lint": "eslint \"src/**/*.ts\"",
     "format": "prettier --write \"src/**/*.ts\""
@@ -45,6 +45,7 @@
   "dependencies": {
     "@noble/hashes": "^2.0.1",
     "@originals/sdk": "^6.2.0",
+    "@originals/tsp": "workspace:*",
     "@originals/vh": "^0.5.0",
     "@scure/base": "^2.2.0"
   },
