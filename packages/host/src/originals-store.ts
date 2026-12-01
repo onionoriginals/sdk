@@ -314,7 +314,10 @@ export function createOriginalsStore(opts: {
       // check above and here: fall back to the normal verify-owner path.
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
       if (!existsSync(ownerPath) || readFileSync(ownerPath, 'utf8') !== subOrgId) {
-        throw new Error('FORBIDDEN', { cause: err });
+        // The EEXIST error names absolute store paths and the caller's key;
+        // a lost race is just FORBIDDEN, like every other foreign owner.
+        // eslint-disable-next-line preserve-caught-error
+        throw new Error('FORBIDDEN');
       }
     }
   }
