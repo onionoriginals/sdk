@@ -2,6 +2,7 @@
  * All copy for the Originals landing page lives in this file.
  * Edit text here; layout and behavior live in the components.
  */
+import { version as sdkVersion } from '../../../packages/sdk/package.json';
 
 export const site = {
   /**
@@ -37,13 +38,14 @@ export const site = {
   wordmark: 'Originals',
   github: 'https://github.com/onionoriginals/sdk',
   /**
-   * Pinned to the `next` tag on purpose. npm's `latest` is still 2.1.0, a major
-   * behind everything this page describes — the SDK this page runs is newer
-   * than `latest` — so a bare
-   * `npm install @originals/sdk` hands a developer a different SDK than the one
-   * they just watched run. Drop the tag only when 3.0.0 is on `latest`.
+   * Untagged on purpose: npm `latest` is the current release (6.2.0 when this
+   * was written, 30 November 2026), so a plain install gives a developer the
+   * released SDK. Never `@next`: that tag still points at 3.0.0-next.1, an old
+   * pre-release with no `./og` export. `developers.versionNote` names the
+   * version this page is built from, read from packages/sdk/package.json, so it follows
+   * each release with no edit here; install-line-honesty.test.ts checks both.
    */
-  install: 'npm install @originals/sdk@next'
+  install: 'npm install @originals/sdk'
 };
 
 export const nav = {
@@ -821,7 +823,7 @@ export const developers = {
   sdkNote:
     'This page uses @originals/sdk, available under the MIT license.',
   versionNote:
-    'This page runs the Originals Protocol SDK, which ships under the `next` tag with its next release. Until that release is published, `next` installs the previous line.',
+    `This page is built from the @originals/sdk source, versioned ${sdkVersion} (it can include changes not yet released). \`npm install @originals/sdk\` installs the latest release from npm. Don’t use the \`next\` tag: it points at an old 3.0 pre-release.`,
   docsLink: {
     label: 'Quickstart and docs on GitHub',
     href: 'https://github.com/onionoriginals/sdk#readme'
