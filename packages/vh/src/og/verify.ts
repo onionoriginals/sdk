@@ -49,6 +49,11 @@ export interface Gathered {
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
+/** Read an evidence set's inputs into log copies, signer histories, resources and packages, as verification does (P7.17). */
+export function gatherEvidence(evidence: EvidenceSet): Gathered {
+  return gather(evidence);
+}
+
 function gather(evidence: EvidenceSet): Gathered {
   const g: Gathered = { copies: [], histories: [], resources: new Map(), mismatched: [], packages: [], invalidInputs: [] };
   const notes = evidence.signerHistories ?? [];
@@ -634,7 +639,9 @@ export async function verifyOffChain(evidence: EvidenceSet, gathered: Gathered, 
 
   const anchorUnread = sorted.some((d) => d.code === "anchoring-sat-not-read");
   const bitcoin: Axes["bitcoin"] = anchorUnread ? "missing-evidence" : opts.bitcoinRead || (anyAnchor && opts.readSats?.size) ? "not-anchored" : "not-read";
-  const rest: Omit<Axes, "outcome"> = { binding: bound ? "bound" : "unbound", history, identity, authority, state, availability, offline, bitcoin };
+  const selected = checkpoint ? evaluated.get(checkpoint)?.node.entry : undefined;
+  const lifecycle = selected ? stateOf(selected).asset.status : "active";
+  const rest: Omit<Axes, "outcome"> = { binding: bound ? "bound" : "unbound", history, identity, authority, state, lifecycle, availability, offline, bitcoin };
   const report: Report = {
     type: "OriginalsVerificationReport",
     profile: OG_METHOD,

@@ -31,6 +31,13 @@ describe('vector reports (T14-075, T14-091)', () => {
     expect(defaultCheck(report)).toBe(true);
   });
 
+  test('T7-080: the pinned loose-input deactivation vector matches the entire expected report', async () => {
+    const report = await verifyOriginal(vectorEvidence('deactivated'));
+    expectSame(report, vjson('deactivated/expected-report.json'));
+    expect(report.axes).toMatchObject({ lifecycle: 'deactivated' });
+    expect(defaultCheck(report)).toBe(true);
+  });
+
   test('T7-045: the same evidence set gives identical reports', async () => {
     const a = await verifyOriginal(vectorEvidence('local'));
     const b = await verifyOriginal(vectorEvidence('local'));
