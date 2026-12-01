@@ -85,7 +85,7 @@ export function prepareFinalRoute(r: Route): Prepared {
   }
   return {
     funding, final: prev, amount, retained, sat, signers,
-    fingerprint: digest(["originals-final-route-v1", r.network, funding, amount.toString(), sat.toString(),
+    fingerprint: digest(["originals-final-route-v2", r.network, funding, amount.toString(), sat.toString(),
       r.signed.hex, admitted, r.entries]),
   };
 }
