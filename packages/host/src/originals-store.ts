@@ -168,8 +168,26 @@ function tryUnlink(path: string): void {
  * host crash leaves an empty/torn file after reboot. Any failure before the
  * rename removes the temp file rather than leaking it.
  */
+function fsyncDirSync(dir: string): void {
+  if (process.platform === 'win32') return;
+  const fd = openSync(dir, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function atomicWriteFile(path: string, data: string | Uint8Array): void {
-  mkdirSync(dirname(path), { recursive: true });
+  // Directories created here must survive power loss too: the entry for each new directory lives in
+  // its parent, so each parent from the first created one down is synced (a first signer log, D25).
+  const created = mkdirSync(dirname(path), { recursive: true });
+  if (created !== undefined) {
+    for (let dir = dirname(path); ; dir = dirname(dir)) {
+      fsyncDirSync(dirname(dir));
+      if (dir === created || dirname(dir) === dir) break;
+    }
+  }
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
     const fd = openSync(tmp, 'w');

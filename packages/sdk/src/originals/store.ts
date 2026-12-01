@@ -52,6 +52,11 @@ export interface StoredRefused {
   historicalAuthorityReason?: string;
   /** The accepted candidate that carried its change, once reconciled (P6.8). The refused entry is kept either way. */
   reconciledAs?: string;
+  /**
+   * D25: for an entry that was already committed when the host refused it, the exact lines of the
+   * entries committed after it, kept here with it, blocked by the refusal, never history.
+   */
+  descendants?: string[];
 }
 
 /** A signed candidate sent, or about to be sent, to a shared host and not yet answered (P6.4). */

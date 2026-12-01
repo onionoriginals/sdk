@@ -358,10 +358,15 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     expect(kept).toMatchObject({ versionId: r.x.versionId, line: r.x.line, historicalAuthorityReason: "key-removed-since", blocked: [r.yId] });
     // Only the submitted entry is refused by the host; its descendant is blocked by that refusal.
     expect((await r.b.refused(r.did)).map((k) => k.versionId)).toEqual([r.x.versionId]);
-    // Preserved in local history, X and what followed it, as a branch; nothing was rewritten.
-    const branch = (await r.storeB.getBranches(r.did)).find((log) => log.includes(r.x.line));
-    expect(branch).toBeDefined();
-    expect(branch!.includes(r.yId)).toBe(true);
+    // Preserved in local history with unchanged bytes: X in its refusal record, Y beside it as blocked.
+    const [record] = await r.storeB.getRefused(r.did);
+    expect(record.entry).toBe(r.x.line);
+    expect(record.descendants?.length).toBe(1);
+    expect(JSON.parse(record.descendants![0]).versionId).toBe(r.yId);
+    // Not an ordinary fork branch: P6.6 reporting is unchanged.
+    expect((await r.storeB.getBranches(r.did)).some((log) => log.includes(r.x.line))).toBe(false);
+    expect((await r.b.get(r.did)).report.fork).toBeNull();
+    expect((await r.b.get(r.did)).report.validAsOf).not.toBeNull();
     // The main line is the host's head: X and Y are not presented as accepted.
     expect((await r.b.get(r.did)).checkpoint).toBe(r.parent);
     expect(await r.b.pending(r.did)).toBeUndefined();
@@ -390,6 +395,10 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     expect(headEntry.versionId).toBe(head);
     expect((await r.b.committedLog(r.did)).includes(r.x.line)).toBe(false);
     expect((await r.b.refused(r.did))[0].reconciledAs).toBe(head);
+    // The refused line is not a competing branch of the reconciled history (P6.6 unchanged).
+    const view = await r.b.get(r.did);
+    expect(view.report.fork).toBeNull();
+    expect(view.report.validAsOf).not.toBeNull();
   });
 
   test("T6-032: the refusal persists, and a store a crash left with the refused entry on its main line is repaired on read (P6.8, D25)", async () => {
@@ -398,8 +407,9 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     expect((await reopened.refused(r.did))[0].historicalAuthorityReason).toBe("key-removed-since");
     expect((await reopened.get(r.did)).checkpoint).toBe(r.parent);
     // As if the process stopped after recording the refusal, before the main line moved.
-    const branch = (await r.storeB.getBranches(r.did)).find((log) => log.includes(r.x.line))!;
-    await r.storeB.commit(r.did, { expectedHead: r.parent, log: branch });
+    const [record] = await r.storeB.getRefused(r.did);
+    const full = `${(await r.b.committedLog(r.did))}${record.entry}\n${record.descendants!.join("\n")}\n`;
+    await r.storeB.commit(r.did, { expectedHead: r.parent, log: full });
     const afterCrash = OriginalsSDK.create({ store: r.storeB, authors: [r.alice.evidence()] });
     expect((await afterCrash.get(r.did)).checkpoint).toBe(r.parent);
     expect(readEvidence((await afterCrash.package(r.did)).bytes).log.includes(r.x.line)).toBe(false);
@@ -450,5 +460,27 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     const timeout = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 2_000));
     const result = await Promise.race([b.submit(mine, reentrant).then((x) => x.status), timeout]);
     expect(result).toBe("stale-parent");
+  });
+
+  test("review: reconcile refuses to build on the host's head while local history is ahead of it (P6.8)", async () => {
+    const r = await committedRefusal();
+    await r.b.edit(r.did, { parent: r.parent, name: "Harbor, local only", author: r.author, signer: r.signer });
+    await rejects(r.b.reconcile(r.did, { host: r.host, refused: r.x.versionId, author: r.author, signer: r.signer, change: { name: "Harbor, reconciled" } }), "stale-parent", "LOCAL_AHEAD_OF_HOST");
+  });
+
+  test("review: a later stale-parent answer never replaces a historical refusal, and pending is cleared only for its own entry", async () => {
+    const { b, did, parent, author, signer, host } = await twoDevices();
+    const mine = await b.sign(await b.prepareEdit(did, { parent, name: "Harbor, twice", author }), signer);
+    const historical: SharedHost = { accepted: (d) => host.accepted(d), async submit() { return { status: "historical-authority", head: parent!, reason: "key-removed-since" }; } };
+    expect((await b.submit(mine, historical)).status).toBe("historical-authority");
+    const [first] = await b.refused(did);
+    expect(first.historicalAuthorityReason).toBe("key-removed-since");
+    // A second copy already in flight gets a stale-parent answer: the historical record stays.
+    const other = await b.sign(await b.prepareEdit(did, { parent, name: "Harbor, other", author }), signer);
+    await (b as unknown as { store: { putPending(d: string, p: unknown): Promise<void> } }).store.putPending(did, { parent, entry: other.line });
+    const decided = await (b as unknown as { decideSubmission(c: unknown, a: unknown): Promise<{ status: string }> }).decideSubmission(mine, { status: "stale-parent", head: "9-elsewhere" });
+    expect(decided.status).toBe("historical-authority");
+    expect((await b.refused(did))[0].historicalAuthorityReason).toBe("key-removed-since");
+    expect((await b.pending(did))?.line).toBe(other.line);
   });
 });
