@@ -42,7 +42,7 @@ export function checkAddress(address: string, network: BitcoinNetwork): Uint8Arr
   try {
     return btc.OutScript.encode(btc.Address(scureNetwork(network)).decode(address));
   } catch (error) {
-    throw new Error(`${address} is not a ${network} address: ${(error as Error).message}`);
+    throw new Error(`${address} is not a ${network} address: ${(error as Error).message}`, { cause: error });
   }
 }
 

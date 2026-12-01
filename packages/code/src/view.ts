@@ -85,7 +85,7 @@ export function createRepositoryView(repo: OpenedRepository): { handle(url: stri
     (repo.entries.get(original) ?? []).map((e, index) => {
       const s = stateOf(e);
       const signer = signerOf(s);
-      let code: BranchMetadata | null = null;
+      let code: BranchMetadata | null;
       try {
         code = metadataOf(e);
       } catch {

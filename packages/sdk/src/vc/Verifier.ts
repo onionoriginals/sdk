@@ -268,7 +268,7 @@ export class Verifier {
     }
 
     const vmDid = verificationMethod.split('#')[0];
-    let didDoc: { [k: string]: unknown } | null = null;
+    let didDoc: { [k: string]: unknown } | null;
     let resolutionFailed = false;
     try {
       // Proof-purpose authorization is a current-authority decision: a

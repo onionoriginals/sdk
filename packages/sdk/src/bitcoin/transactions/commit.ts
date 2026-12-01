@@ -692,7 +692,7 @@ export async function createCommitTransaction(
   // This ensures that after we know the actual input count, we have enough funds
   let selectedUtxos: Utxo[] = [];
   let totalInputValue = 0;
-  let estimatedFee = 0;
+  let estimatedFee: number;
   let iteration = 0;
   // The output count the funding decision was made against. Step 8 must reuse
   // it, not re-derive it: re-deriving from a one-output fee can flip back to
@@ -748,7 +748,7 @@ export async function createCommitTransaction(
       throw new Error(
         `Insufficient funds. Need ${targetAmount} sats for commit output (${commitOutputValue} sats) and estimated fees. ` +
         `Available: ${validUtxos.reduce((sum, u) => sum + u.value, 0)} sats from ${validUtxos.length} valid UTXO(s). ` +
-        `${error instanceof Error ? error.message : 'Unknown error'}`
+        `${error instanceof Error ? error.message : 'Unknown error'}`, { cause: error }
       );
     }
 
