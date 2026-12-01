@@ -1,6 +1,6 @@
 ---
 "@originals/vh": minor
-"@originals/sdk": minor
+"@originals/sdk": major
 ---
 
 did:og on Bitcoin, following spec #102 (D24).
