@@ -100,6 +100,7 @@ export interface Axes {
   identity: "complete" | "incomplete" | "failed";
   authority: "current" | "historical";
   state: "current" | "valid-as-of" | "historical-checkpoint" | "conflict" | "none";
+  lifecycle: "active" | "deactivated";
   availability: "complete" | "partial" | "none";
   offline: "self-contained" | "needs-external";
   bitcoin: "not-anchored" | "anchored" | "undetermined" | "missing-evidence" | "not-read";
@@ -247,6 +248,7 @@ const AXIS_VALUES: Record<keyof Axes, readonly string[]> = {
   identity: ["complete", "incomplete", "failed"],
   authority: ["current", "historical"],
   state: ["current", "valid-as-of", "historical-checkpoint", "conflict", "none"],
+  lifecycle: ["active", "deactivated"],
   availability: ["complete", "partial", "none"],
   offline: ["self-contained", "needs-external"],
   bitcoin: ["not-anchored", "anchored", "undetermined", "missing-evidence", "not-read"],

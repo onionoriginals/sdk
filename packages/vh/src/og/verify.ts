@@ -639,7 +639,9 @@ export async function verifyOffChain(evidence: EvidenceSet, gathered: Gathered, 
 
   const anchorUnread = sorted.some((d) => d.code === "anchoring-sat-not-read");
   const bitcoin: Axes["bitcoin"] = anchorUnread ? "missing-evidence" : opts.bitcoinRead || (anyAnchor && opts.readSats?.size) ? "not-anchored" : "not-read";
-  const rest: Omit<Axes, "outcome"> = { binding: bound ? "bound" : "unbound", history, identity, authority, state, availability, offline, bitcoin };
+  const selected = checkpoint ? evaluated.get(checkpoint)?.node.entry : undefined;
+  const lifecycle = selected ? stateOf(selected).asset.status : "active";
+  const rest: Omit<Axes, "outcome"> = { binding: bound ? "bound" : "unbound", history, identity, authority, state, lifecycle, availability, offline, bitcoin };
   const report: Report = {
     type: "OriginalsVerificationReport",
     profile: OG_METHOD,

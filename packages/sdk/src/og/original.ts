@@ -149,7 +149,8 @@ export function disclosure(input: { name: string; mediaType: string; bytes: numb
  */
 export function describeTransferCheck(report: Report): string {
   const passes = transferCheck(report);
+  const lifecycle = "lifecycle" in report.axes && report.axes.lifecycle === "deactivated" ? " The Original is deactivated." : "";
   const shallow = report.diagnostics.filter((d) => d.code === "insufficient-depth").map((d) => d.item.id);
   const verdict = passes ? "passes" : shallow.length ? `fails: ${shallow.length} publication(s) of the history are fewer than ${OG_LIMITS.transferDepth} blocks deep (${shallow.join(", ")})` : "fails";
-  return `Transfer check on the Original's publication history (the anchoring publication and every publication the head depends on at least ${OG_LIMITS.transferDepth} blocks deep): ${verdict}. It does not check how deep the transaction that last moved the sat is; check that separately if you need the transfer itself settled.`;
+  return `Transfer check on the Original's publication history (the anchoring publication and every publication the head depends on at least ${OG_LIMITS.transferDepth} blocks deep): ${verdict}.${lifecycle} It does not check how deep the transaction that last moved the sat is; check that separately if you need the transfer itself settled.`;
 }
