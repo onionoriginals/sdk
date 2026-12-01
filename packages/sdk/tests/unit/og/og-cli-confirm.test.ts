@@ -85,4 +85,28 @@ describe('confirmations', () => {
     a.close();
     b.close();
   });
+
+  test('a routing warning ignores a partial line typed ahead of it, even when input then ends (D24)', async () => {
+    const s = streams(false);
+    const a = confirmations(s.input, s.output, { mainnet: false });
+    s.input.write('yes');
+    await tick();
+    const warning = a.confirm('Confirm this exact routing despite the warning?', { fresh: true });
+    s.input.end();
+    expect(await warning).toBe(false);
+    a.close();
+  });
+
+  test('a routing warning ignores a partial line completed after it is shown', async () => {
+    const s = streams(false);
+    const a = confirmations(s.input, s.output, { mainnet: false });
+    s.input.write('ye');
+    await tick();
+    const warning = a.confirm('Confirm this exact routing despite the warning?', { fresh: true });
+    s.input.write('s\n');
+    await tick();
+    s.input.write('yes\n');
+    expect(await warning).toBe(true);
+    a.close();
+  });
 });

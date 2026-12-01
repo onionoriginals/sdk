@@ -12,6 +12,6 @@ did:og on Bitcoin, following spec #102 (D24).
 
 Changes existing callers may notice:
 
-- `@originals/vh/og` types: `MergedSat.holder`, `SatRead.holder`, `PresentationWarning.missing`, `blockedBy` and `AnchoredEvaluator` have new shapes.
+- `@originals/vh/og` types: `MergedSat.holder`, `SatRead.holder`, `PresentationWarning.missing` and `AnchoredEvaluator` have new shapes.
 - `verifyOriginal` throws `BuyerVerificationUnavailableError` when the earlier claims supplied exceed the buyer classification budget.
-- `@originals/sdk/og`: `OrdExplorer.output()` may return `inscriptions: null`. `readSatEvidence()` returns the new holder shape. `describeTransferCheck()` on a report stored before this version says `unavailable` until the Original is verified again.
+- `@originals/sdk/og`: `OrdExplorer.output()` may return `inscriptions: null`. `readSatEvidence()` returns the new holder shape. `describeTransferCheck()` on a Bitcoin report stored before this version says `unavailable` until the Original is verified again.

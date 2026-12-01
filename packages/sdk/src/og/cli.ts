@@ -227,7 +227,21 @@ export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }
   const queued: string[] = [];
   let waiting: ((line: string | null) => void) | undefined;
   let ended = false;
+  // Whether input holds a partial line (text after the last line feed). Readline keeps it and emits it
+  // later as a line, so a question that must not take earlier input also discards that line (D24).
+  let partial = false;
+  let skipPartial = false;
+  input.on("data", (chunk: Buffer | string) => {
+    const text = String(chunk);
+    const nl = text.lastIndexOf("\n");
+    partial = nl === -1 ? partial || text.length > 0 : nl < text.length - 1;
+  });
   rl.on("line", (line) => {
+    if (skipPartial) {
+      skipPartial = false;
+      partial = false;
+      return;
+    }
     if (waiting) {
       const w = waiting;
       waiting = undefined;
@@ -245,7 +259,11 @@ export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }
         output.write(`${question}\nOn mainnet the answer has to be typed at a terminal; standard input is not one, so this is a no.\n`);
         return false;
       }
-      if (options.mainnet || ask.fresh) queued.length = 0; // typed ahead of the question: not an answer to it
+      if (options.mainnet || ask.fresh) {
+        // Typed ahead of the question, whole lines or a partial one: not an answer to it.
+        queued.length = 0;
+        skipPartial = partial;
+      }
       output.write(`${question} Type "yes" to continue: `);
       const line = queued.length > 0 ? queued.shift()! : ended ? null : await new Promise<string | null>((r) => { waiting = r; });
       if (line === null) output.write("\n(no answer: input ended)\n");
