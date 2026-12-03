@@ -113,4 +113,46 @@ describe('T6-033 (P6.7, D25): the evidence behind a historical-authority refusal
     expect(hosted('asset/did.jsonl')).toBe(head);
 
   });
+
+  test('P7.20: an editor entry on a head that is historically authorized only is refused; the head is unchanged', async () => {
+    const author = await rotatingAuthor();
+    const edUpdate = localSigner('Ed25519', new Uint8Array(32).fill(51));
+    const edSecret = new Uint8Array(32).fill(52);
+    const edGenesis = await createLog({
+      versionTime: '2026-11-01T00:00:00Z',
+      parameters: { method: 'did:vh:1.0', scid: '{SCID}', updateKeys: [edUpdate.publicKeyMultibase] },
+      state: document('did:vh:{SCID}', 'e', edSecret),
+      sign: signWith(edUpdate, { cryptosuite: 'eddsa-jcs-2022', verificationMethod: `did:key:${edUpdate.publicKeyMultibase}#${edUpdate.publicKeyMultibase}` }),
+    });
+    const edDid = edGenesis.state.id as string;
+    const editor = { did: edDid, verificationMethod: `${edDid}#e`, versionId: edGenesis.versionId };
+    const edSigner = keySigner({ keyType: 'Ed25519', secretKey: edSecret, verificationMethod: `${edDid}#e` });
+    let t = Date.parse('2026-11-19T00:00:00Z');
+    const sdk = OriginalsSDK.create({ store: new MemoryStore(), authors: [{ did: author.did, log: author.oldLog }, { did: edDid, log: serializeLog([edGenesis]) }], clock: () => (t += 1000) });
+    const created = await sdk.create({ name: 'Harbor', resource: { mediaType: 'application/octet-stream', bytes: enc('v1') }, author: author.ref, signer: author.signer });
+    if (created.kind !== 'original') throw new Error('expected an Original');
+    const did = created.original.did;
+    const granted = await sdk.edit(did, { parent: created.original.checkpoint, editors: [{ did: edDid, name: true, metadata: false, resource: false }], author: author.ref, signer: author.signer });
+
+    const dataDir = mkdtempSync(join(tmpdir(), 'shared-p720-'));
+    const store = createOriginalsStore({ dataDir });
+    for (const [path, bytes] of readZip((await sdk.package(did)).bytes)) {
+      store.saveBytes(OWNER.sub, `${SITE}/originals/${path}`, bytes, path.endsWith('.json') ? 'application/json' : 'application/jsonl');
+    }
+    // The host learns of the author's rotation, which retires the key that signed the head.
+    store.saveBytes(OWNER.sub, `${SITE}/originals/${signerPath(author.did)}/did.jsonl`, enc(author.newLog), 'application/jsonl');
+    const saves = createSharedSaves({ store, now: () => t });
+    const head = readFileSync(join(dataDir, 'hosted', SITE, 'originals', 'asset/did.jsonl'), 'utf8');
+
+    const candidate = await sdk.sign(await sdk.prepareEdit(did, { parent: granted.original.checkpoint, name: 'Harbor, by the editor', editor }), edSigner);
+    let submission: Submission | undefined;
+    await sdk.submit(candidate, { submit: (sub) => { submission = sub; return Promise.reject(new Error('captured')); }, accepted: () => Promise.reject(new Error('unused')) }).catch(() => undefined);
+    if (!submission) throw new Error('no submission captured');
+    const parsed = parseSubmission(encodeSubmission({ ...submission, identities: submission.identities.filter((i) => i.did !== author.did) }));
+    if ('http' in parsed) throw new Error('submission did not parse');
+    const res = await saves.submit(SITE, parsed, OWNER);
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject({ result: 'rejected', rule: 'P7.20' });
+    expect(readFileSync(join(dataDir, 'hosted', SITE, 'originals', 'asset/did.jsonl'), 'utf8')).toBe(head);
+  });
 });

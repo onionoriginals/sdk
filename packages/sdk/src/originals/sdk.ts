@@ -2311,7 +2311,12 @@ export class OriginalsSDK {
     // Evidence is gathered outside the lock too: an `authors` resolver may call back into this SDK.
     const sending = await this.submissionOf(candidate, withEntry);
     // Refused meanwhile (another submit's answer while evidence was gathered): never sent (P6.8).
-    await this.exclusive(did, async () => { await this.notRefused(did, candidate.versionId); await this.notPinnedToWithheld(candidate); });
+    await this.exclusive(did, async () => {
+      await this.notRefused(did, candidate.versionId);
+      // Its parent refused meanwhile: the candidate is blocked by that refusal too (D25).
+      if (candidate.parent !== null) await this.notRefused(did, candidate.parent);
+      await this.notPinnedToWithheld(candidate);
+    });
     const answer = checkAnswer(await host.submit(sending), did);
     const finish = await this.exclusive(did, () => this.decideSubmission(candidate, answer));
     return finish();
@@ -2596,6 +2601,13 @@ export class OriginalsSDK {
       sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `${view.checkpoint} is not a verified checkpoint of ${did}: a shared host refused an entry in it (P6.8, D25)`);
     }
     await this.noWithheldPins(prefix);
+    for (const p of parents) {
+      const withheldThere = await this.withheldVersions(p.did);
+      if (versionIds(p.log).some((id) => withheldThere.has(id))) {
+        sdkError("incomplete-evidence", "PARENT_VERSION_REFUSED", `the parent log of ${p.did} holds an entry a shared host refused (P6.8, D25)`);
+      }
+      await this.noWithheldPins(p.log);
+    }
     return { bytes: writeEvidence({ manifest, log: prefix, authors, bytes, ...(parents.length > 0 ? { parents } : {}) }), manifest };
   }
 
@@ -2856,7 +2868,12 @@ export class OriginalsSDK {
     for (const log of [contents.log, ...(contents.parents ?? []).map((p) => p.log)]) await this.noWithheldPins(log);
     for (const parent of contents.parents ?? []) {
       if (!r.parentAuthority || r.parentAuthority.status !== "verified") break;
-      if (!(await this.store.get(parent.did))) await this.store.commit(parent.did, { expectedHead: null, log: parent.log });
+      await this.exclusive(parent.did, async () => {
+        if (await this.store.get(parent.did)) return;
+        // P5.24, D25: checked again right before it is stored.
+        await this.noWithheldPins(parent.log);
+        await this.store.commit(parent.did, { expectedHead: null, log: parent.log });
+      });
     }
     return this.storeImport(contents, r, from);
   }

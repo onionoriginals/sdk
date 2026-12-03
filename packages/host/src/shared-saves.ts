@@ -756,6 +756,11 @@ export function createSharedSaves(deps: { store: OriginalsStore; now: () => numb
       return refuse(422, 'entry_historically_authorized_only',
         label === null ? { reason } : { result: 'rejected', rule: 'P6.7', head, reason: label, reasonDetail: reason });
     }
+    // P7.20: a head that is historically authorized only, with no author entry after it, is extended
+    // only by a current-key author entry; an editor entry on it is refused, the head unchanged.
+    if (state?.editor && report.historicallyAuthorizedOnly.some((h) => h.versionId === head)) {
+      return refuse(422, 'head_needs_author_endorsement', { result: 'rejected', rule: 'P7.20', head, reason: 'head-historically-authorized-only' });
+    }
     // Store durably and publish only after admission (P6.2).
     for (const [digest, bytes] of newBytes) {
       store.saveBytes(owner, `${siteKey}/originals/resources/${digest}`, bytes, signedMediaType(s.entry, digest) ?? 'application/octet-stream');

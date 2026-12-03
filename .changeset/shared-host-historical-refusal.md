@@ -12,6 +12,7 @@ Shared hosts and the SDK keep a historically authorized entry as refused, never 
 - **Host keeps its evidence** (D25). A host that refuses on the strength of a newer signer DID log supplied with the submission stores that log before it answers. A later submission with the older log can't get the same entry accepted.
 - **Locking.** Local decisions for one Original run one at a time. The call to the host runs outside that lock, so a host that calls back into the SDK can't deadlock it.
 - **Durability.** `FileStore` syncs the Original's directory whenever it writes `refused/` or `branches/`.
+- **Endorsement (P7.20).** A shared host refuses an editor entry on a head that is historically authorized only, with `{result: "rejected", rule: "P7.20"}`. Only a current-key author entry can extend such a head.
 - **Host answers.** An acceptance that names the candidate's parent as the head is rejected as `HOST_ANSWER_INVALID`.
 
 Changes existing callers may notice:
