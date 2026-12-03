@@ -1965,6 +1965,15 @@ export class OriginalsSDK {
       if (r.historicalAuthorityReason === undefined) continue;
       for (const line of [r.entry, ...(r.descendants ?? [])]) out.add((JSON.parse(line) as { versionId: string }).versionId);
     }
+    if (out.size === 0) return out;
+    // Derived from the held log as well, never only from what a record managed to store: every entry
+    // after a refused one on the main line is blocked by it, even before settling has recorded it.
+    const held = (await this.store.get(did))?.log;
+    if (held) {
+      const ids = versionIds(held);
+      const k = ids.findIndex((id) => out.has(id));
+      if (k >= 0) for (const id of ids.slice(k + 1)) out.add(id);
+    }
     return out;
   }
 
@@ -2297,7 +2306,10 @@ export class OriginalsSDK {
   async commitDraft(draft: Draft): Promise<CommitResult> {
     const stored = (await this.settledLog(draft.original)) ?? "";
     if (versionIds(stored).includes(draft.entry.versionId)) {
-      return { status: "duplicate", original: await this.get(draft.original) };
+      const original = await this.get(draft.original);
+      // D25: refused meanwhile: a refusal, never a duplicate.
+      await this.exclusive(draft.original, () => this.notRefused(draft.original, draft.entry.versionId));
+      return { status: "duplicate", original };
     }
     return this.commitCandidate(await this.finalizeDraft(draft));
   }
@@ -2308,7 +2320,10 @@ export class OriginalsSDK {
     if (Array.isArray(signer) && signer.length === 0) this.requireSigner(undefined as never, draft.original);
     const stored = (await this.settledLog(draft.original)) ?? "";
     if (versionIds(stored).includes(draft.entry.versionId)) {
-      return { status: "duplicate", original: await this.get(draft.original) };
+      const original = await this.get(draft.original);
+      // D25: refused meanwhile: a refusal, never a duplicate.
+      await this.exclusive(draft.original, () => this.notRefused(draft.original, draft.entry.versionId));
+      return { status: "duplicate", original };
     }
     return this.commitCandidate(await this.sign(draft, signer));
   }
@@ -2476,6 +2491,16 @@ export class OriginalsSDK {
         sdkError("fork", "HOST_DIVERGES", `${candidate.versionId} is committed locally but not accepted at the host's head ${hostHead}; sync keeps the host's branch beside local history (P6.6)`, { hostHead });
       }
       // Persist the irreversible decision first. If deleting pending fails, pending() suppresses this same entry.
+      // Another signed copy of this version already refused as stale-parent: that record is upgraded in
+      // place (the store keeps one record per version, with its exact bytes); a historical refusal stands.
+      const sameVersion = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId);
+      if (sameVersion && historical) {
+        const upgraded: StoredRefused = { ...sameVersion, hostHead, historicalAuthorityReason: answer.reason };
+        await this.store.putRefused(did, upgraded);
+        await this.settleRefused(did);
+        await this.clearPending(did, candidate.line);
+        return done({ status: "historical-authority", hostHead, reason: answer.reason, refused: await this.hydrateRefused(did, upgraded) });
+      }
       await this.store.putRefused(did, record);
       await this.clearPending(did, candidate.line);
       const refused = await this.hydrateRefused(did, record);
@@ -2498,6 +2523,7 @@ export class OriginalsSDK {
       await this.exclusive(did, async () => {
         await this.notRefused(did, candidate.versionId);
         await this.notRefused(did, original.checkpoint);
+        await this.noWithheldPins((await this.store.get(did))?.log ?? "");
       });
       return { status, checkpoint: candidate.versionId, hostHead, behind: hostHead !== candidate.versionId, original };
     };
@@ -2685,7 +2711,7 @@ export class OriginalsSDK {
       if (versionIds(log).some((id) => withheld.has(id))) {
         sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `${view.checkpoint} is not a verified checkpoint of ${did}: a shared host refused an entry in it (P6.8, D25)`);
       }
-      await this.noWithheldPins(prefix);
+      await this.noWithheldPins(log);
       await this.noWithheldParents(parents);
     });
     return { bytes: writeEvidence({ manifest, log: prefix, authors, bytes, ...(parents.length > 0 ? { parents } : {}) }), manifest };

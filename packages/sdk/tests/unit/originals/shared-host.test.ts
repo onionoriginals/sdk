@@ -566,4 +566,16 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     expect((await env.b.get(env.did)).checkpoint).toBe(env.parent);
     expect((await env.b.committedLog(env.did)).includes(x.original.checkpoint)).toBe(false);
   });
+
+  test("review: entries after a refused one are blocked even before the refusal record lists them (D25)", async () => {
+    const env = await twoDevices();
+    const x = await env.b.edit(env.did, { parent: env.parent, name: "Harbor, X", author: env.author, signer: env.signer });
+    const y = await env.b.edit(env.did, { parent: x.original.checkpoint, name: "Harbor, Y", author: env.author, signer: env.signer });
+    const xLine = (await env.storeB.get(env.did))!.log.trimEnd().split("\n").at(-2)!;
+    // As if the write adding Y to the record failed after the refusal itself was recorded.
+    await env.storeB.putRefused(env.did, { label: "refused", parent: env.parent!, entry: xLine, hostHead: env.parent!, historicalAuthorityReason: "key-removed-since" });
+    const withheld = await (env.b as unknown as { withheldVersions(d: string): Promise<Set<string>> }).withheldVersions(env.did);
+    expect(withheld.has(x.original.checkpoint)).toBe(true);
+    expect(withheld.has(y.original.checkpoint)).toBe(true);
+  });
 });
