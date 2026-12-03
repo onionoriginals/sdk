@@ -14,7 +14,7 @@ this is that flow. The owner runs every mainnet step: nobody else funds, signs o
 | og-test-2 (did:og `QmatdyXa…`, sat 1927917275415833, reveal `c4cff529…5b6b`, block 977145) | mainnet, 22 Nov 2026 | The same with the file inscribed in full (`--body full`, 226-byte text/markdown) and the author log resolved (D22); verify passed at tip 977150 |
 | `og-anchor-regtest.ts --print` (CI: the "Regtest creator journey" workflow; also `bun run --cwd packages/sdk regtest:og`) | regtest (Bitcoin Core + ord 0.29) | **This runbook's path, end to end, with this pull request's code:** `author --adopt` of a DID already published, `prepare` at the live rate with no `--fee-rate` under `--max-fee-rate` (a cap below the live rate stops it with nothing saved), fund with exactly the printed amount, broadcast, verify PASS; then every case in "Recovery" (`anchor sweep`) |
 | Unit tests (packages/sdk/tests/unit/og) | none | Each change below against stub chains |
-| Testnet4 run (`~/originals-anchor/testnet4-1`, funding confirmed in block 164574) | testnet4 | The Esplora (mempool.space) path. It found the bug fixed below (unknown transactions read as "in the mempool"). Rebroadcast with the fix on 3 Dec 2026; the result is in the pull request, not here |
+| Testnet4 run (did:og `QmPsnchy…`, sat 743495046737521, inscription `4ddf9c98…5d80i0`, reveal in block 164596) | testnet4, 3 Dec 2026 | The Esplora (mempool.space) path with this pull request's code: fund, broadcast, verify **PASS** at tip 164601 (6 confirmations; outcome verified, state current, bitcoin anchored, transfer check passes, author log served). Its first broadcast hit the bug fixed below and sent nothing; the rebroadcast with the fix sent and confirmed. 111 + 731 = 842 vB for 251 bytes. Its author was og-test-1 (`--name`), not `--adopt`, and it ran without `--max-fee-rate` stops; regtest covers those |
 
 **What changed since og-test-2** (none of it ran on mainnet):
 - **The fee cap**, `--max-fee-rate` (anchor.ts: `usableFeeRate`, `liveFeeRateWithinCap`, and the checks
@@ -29,13 +29,13 @@ this is that flow. The owner runs every mainnet step: nobody else funds, signs o
   `/tx/<txid>/status` with `{"confirmed":false}` even for a txid it has never seen (checked 3 Dec 2026, on
   mainnet, testnet4 and signet). The CLI read that as "in the mempool", so `broadcast` could skip
   sending and report `pending`. It now reads `/tx/<txid>`, which is 404 for an unknown transaction.
-  Regtest uses Bitcoin Core RPC, not Esplora, so **the regtest run does not cover this code path.**
-  Testnet4 does, if it confirms.
+  Regtest uses Bitcoin Core RPC, not Esplora, so **the regtest run does not cover this code path**;
+  the testnet4 run does.
 - The ord explorer defaults for signet and testnet, the Cloudflare 403 message, the ord proxy script.
 
-**Untested end to end:** the full mainnet path through mempool.space with this code. Regtest proves the
-steps, and og-test-1 and og-test-2 prove the signing and sizing, but nothing has gone from adopt to
-verify on mainnet with this build.
+**Untested end to end:** the mainnet path with this code. Regtest runs every runbook step (Core RPC),
+testnet4 runs the mempool.space path (without `--adopt`), and og-test-1 and og-test-2 prove the
+signing and sizing on mainnet. Nothing has gone from adopt to verify on mainnet with this build.
 
 ## Who holds what
 
