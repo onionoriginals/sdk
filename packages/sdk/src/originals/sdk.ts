@@ -2210,7 +2210,7 @@ export class OriginalsSDK {
 
   /** Verify and durably commit a cosigned draft once every signer it names has signed (P5.19; P6.1, P6.2, P6.4). */
   async commitDraft(draft: Draft): Promise<CommitResult> {
-    const stored = (await this.store.get(draft.original))?.log ?? "";
+    const stored = (await this.settledLog(draft.original)) ?? "";
     if (versionIds(stored).includes(draft.entry.versionId)) {
       return { status: "duplicate", original: await this.get(draft.original) };
     }
@@ -2221,7 +2221,7 @@ export class OriginalsSDK {
   async commit(draft: Draft, signer: OriginalsSigner | OriginalsSigner[]): Promise<CommitResult> {
     for (const s of Array.isArray(signer) ? signer : [signer]) this.requireSigner(s, draft.original);
     if (Array.isArray(signer) && signer.length === 0) this.requireSigner(undefined as never, draft.original);
-    const stored = (await this.store.get(draft.original))?.log ?? "";
+    const stored = (await this.settledLog(draft.original)) ?? "";
     if (versionIds(stored).includes(draft.entry.versionId)) {
       return { status: "duplicate", original: await this.get(draft.original) };
     }
@@ -2238,6 +2238,8 @@ export class OriginalsSDK {
   private async finishCommit(candidate: SignedCandidate, log: string): Promise<CommitResult> {
     const signed = this.signedReports.get(candidate);
     const report = signed?.log === log ? signed.report : await this.verify(log);
+    // Refused while this was verified: the refusal stands and the result is never reported (D25).
+    await this.notRefused(candidate.original, candidate.versionId);
     await this.retain(report);
     return { status: "committed", original: this.view(candidate.original, report), ...(candidate.preview ? { preview: candidate.preview } : {}) };
   }
@@ -2293,6 +2295,8 @@ export class OriginalsSDK {
     const withEntry = await this.exclusive(did, () => this.prepareSubmission(candidate));
     // Evidence is gathered outside the lock too: an `authors` resolver may call back into this SDK.
     const sending = await this.submissionOf(candidate, withEntry);
+    // Refused meanwhile (another submit's answer while evidence was gathered): never sent (P6.8).
+    await this.exclusive(did, async () => { await this.notRefused(did, candidate.versionId); await this.notPinnedToWithheld(candidate); });
     const answer = checkAnswer(await host.submit(sending), did);
     const finish = await this.exclusive(did, () => this.decideSubmission(candidate, answer));
     return finish();
@@ -2399,6 +2403,8 @@ export class OriginalsSDK {
     const status = answer.status, hostHead = answer.head;
     return async () => {
       const original = log === undefined ? await this.get(did) : (await this.finishCommit(candidate, log)).original;
+      // Refused by another host while this was verified: the refusal stands (D25).
+      await this.notRefused(did, candidate.versionId);
       return { status, checkpoint: candidate.versionId, hostHead, behind: hostHead !== candidate.versionId, original };
     };
   }
@@ -2867,6 +2873,24 @@ export class OriginalsSDK {
     const result = (status: ImportResult["status"]) => status;
     await this.settleRefused(did);
     const local = (await this.store.get(did))?.log;
+    // P5.24, D25: an entry pinning a parent version a refusal withholds is never stored as history.
+    for (const line of lines(contents.log)) {
+      const parent = (JSON.parse(line) as { state?: { asset?: { parent?: { did?: unknown; versionId?: unknown } } } }).state?.asset?.parent;
+      if (typeof parent?.did === "string" && typeof parent.versionId === "string" && (await this.withheldVersions(parent.did)).has(parent.versionId)) {
+        sdkError("unauthorized-key", "PARENT_VERSION_REFUSED", `the import pins ${parent.versionId} of ${parent.did}, which a shared host refused (P6.8, D25)`);
+      }
+    }
+    // D25: a copy whose only difference is entries a refusal withholds brings nothing new.
+    const withheld = await this.withheldVersions(did);
+    const cutAt = incoming.findIndex((id) => withheld.has(id));
+    if (local && cutAt >= 0) {
+      const have = versionIds(local);
+      const kept = incoming.slice(0, cutAt);
+      if (kept.length <= have.length && kept.every((id, i) => have[i] === id)) {
+        await this.keepBytes(contents, local);
+        return result(kept.length === have.length ? "already-current" : "kept-newer-local");
+      }
+    }
     if (local) {
       const have = versionIds(local);
       const sharesPrefix = (a: string[], b: string[]) => a.every((id, i) => b[i] === id);

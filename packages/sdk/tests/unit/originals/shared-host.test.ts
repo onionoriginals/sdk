@@ -418,8 +418,13 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     const full = `${(await r.b.committedLog(r.did))}${record.entry}\n${record.descendants!.join("\n")}\n`;
     await r.storeB.commit(r.did, { expectedHead: r.parent, log: full });
     const afterCrash = OriginalsSDK.create({ store: r.storeB, authors: [r.alice.evidence()] });
-    expect((await afterCrash.get(r.did)).checkpoint).toBe(r.parent);
-    expect(readEvidence((await afterCrash.package(r.did)).bytes).log.includes(r.x.line)).toBe(false);
+    // Committing the refused draft again is a refusal, never a duplicate.
+    const [kept] = await afterCrash.refused(r.did);
+    await rejects(afterCrash.commit(kept.draft, r.signer), "unauthorized-key", "CANDIDATE_REFUSED");
+    await r.storeB.commit(r.did, { expectedHead: (await afterCrash.get(r.did)).checkpoint, log: full });
+    const afterCrash2 = OriginalsSDK.create({ store: r.storeB, authors: [r.alice.evidence()] });
+    expect((await afterCrash2.get(r.did)).checkpoint).toBe(r.parent);
+    expect(readEvidence((await afterCrash2.package(r.did)).bytes).log.includes(r.x.line)).toBe(false);
   });
 
   test("review: overlapping submits of one candidate never leave it both refused and committed (P6.8)", async () => {
@@ -527,7 +532,8 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     const candidate = { kind: "candidate", original: env.did, parent: env.parent, versionId: x.original.checkpoint, line: xLine, entry: parseJson(xLine), bytes: new Map() };
     const refusing: SharedHost = { accepted: (d) => env.host.accepted(d), async submit() { return { status: "historical-authority", head: env.parent!, reason: "key-removed-since" }; } };
     expect((await env.b.submit(candidate as never, refusing)).status).toBe("historical-authority");
-    await env.b.import(before);
+    // Nothing new to it: not reported as a conflict to the caller.
+    expect((await env.b.import(before)).status).toBe("already-current");
     const view = await env.b.get(env.did);
     expect(view.checkpoint).toBe(env.parent);
     expect(view.report.fork).toBeNull();

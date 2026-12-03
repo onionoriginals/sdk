@@ -184,10 +184,12 @@ function fsyncDirSync(dir: string): void {
  */
 function mkdirDurable(dir: string): void {
   const created = mkdirSync(dir, { recursive: true });
-  if (created === undefined) return;
+  // Synced every time, not only when this call created them: a retry after a failed sync must still
+  // make them durable before it succeeds. The two nearest levels cover every path this store writes.
+  const top = created ?? dirname(dirname(dir));
   for (let d = dir; ; d = dirname(d)) {
     fsyncDirSync(dirname(d));
-    if (d === created || dirname(d) === d) break;
+    if (d === top || dirname(d) === d) break;
   }
 }
 
