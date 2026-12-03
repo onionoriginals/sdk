@@ -787,6 +787,11 @@ function versionIdOfLine(line: string): string[] {
   }
 }
 
+/** A log line in canonical (JCS) form: equal for any two encodings of the same signed entry (P14.2). */
+function canonicalLine(line: string): string {
+  return canonicalize(parseJson(line));
+}
+
 /** Lines of a log, each ending in its line feed: the leading lines' exact text (P14.2). */
 function serializeLines(logLines: string[]): string {
   return logLines.map((line) => `${line}\n`).join("");
@@ -1967,7 +1972,8 @@ export class OriginalsSDK {
   /** P6.8: these exact signed bytes were refused by a host, whatever became of their version. */
   private async notRefusedCopy(did: string, candidate: SignedCandidate): Promise<void> {
     const record = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId);
-    if (record && (record.entry === candidate.line || (record.copies ?? []).includes(candidate.line))) {
+    const mine = canonicalLine(candidate.line);
+    if (record && [record.entry, ...(record.copies ?? [])].some((line) => canonicalLine(line) === mine)) {
       sdkError(record.historicalAuthorityReason === undefined ? "stale-parent" : "unauthorized-key", "CANDIDATE_REFUSED",
         `this signed copy of ${candidate.versionId} was refused by a shared host and is never sent again (P6.8)`);
     }
@@ -3107,9 +3113,10 @@ export class OriginalsSDK {
       .map(refusedVersionId));
     // Exact refused bytes are never history, even for a version another copy of which is (P6.8).
     const records = await this.store.getRefused(did);
-    const refusedLines = new Set(records.flatMap((r) => [r.entry, ...(r.copies ?? [])]));
-    const localLines = new Set(local ? lines(local) : []);
-    const carriesRefusedCopy = lines(contents.log).some((line) => refusedLines.has(line) && !localLines.has(line));
+    // Compared in canonical (JCS) form: a re-encoding of the refused bytes is the same signed entry (P14.2).
+    const refusedLines = new Set(records.flatMap((r) => [r.entry, ...(r.copies ?? [])]).map(canonicalLine));
+    const localLines = new Set((local ? lines(local) : []).map(canonicalLine));
+    const carriesRefusedCopy = lines(contents.log).map(canonicalLine).some((line) => refusedLines.has(line) && !localLines.has(line));
     if (carriesRefusedCopy || incoming.some((id) => refused.has(id))) {
       await this.keepEvidence(contents, r, from);
       await this.store.putBranch(did, contents.log);

@@ -665,9 +665,14 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     const local = await env.b.committedLog(env.did);
     // B followed by a further entry C, as a host log extending the refused copy would be.
     const withB = `${local.replace(a.line, bLine)}{"versionId":"3-QmC","state":{}}\n`;
+    // The same refused entry re-encoded (an escaped character): still the refused copy.
+    const reencoded = withB.replace(bLine, bLine.replace(/"name":"Harbor, accepted copy"/, '"name":"Harbor\\u002c accepted copy"'));
+    expect(reencoded).not.toBe(withB);
     const ids = withB.trimEnd().split("\n").map((l) => JSON.parse(l).versionId as string);
-    const status = await storeImport({ log: withB, authors: [], bytes: new Map() }, { original: env.did, retain: { authors: {} } }, "host", env.did, ids, false).catch((e: Error) => `threw: ${e.message}`);
-    expect(status).not.toBe("imported");
+    for (const log of [withB, reencoded]) {
+      const status = await storeImport({ log, authors: [], bytes: new Map() }, { original: env.did, retain: { authors: {} } }, "host", env.did, ids, false).catch((e: Error) => `threw: ${e.message}`);
+      expect(status).not.toBe("imported");
+    }
     expect((await env.b.committedLog(env.did)).includes(bLine)).toBe(false);
   });
 });
