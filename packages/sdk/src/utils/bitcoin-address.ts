@@ -116,19 +116,19 @@ export function validateBitcoinAddress(address: string, network: BitcoinNetwork)
     
     // Check for common error patterns and provide helpful messages
     if (errorMessage.includes('Invalid checksum') || errorMessage.includes('checksum')) {
-      throw new Error(`Invalid Bitcoin address checksum for address: ${trimmedAddress}`);
+      throw new Error(`Invalid Bitcoin address checksum for address: ${trimmedAddress}`, { cause: error });
     }
     
     if (errorMessage.includes('Invalid prefix') || errorMessage.includes('prefix')) {
-      throw new Error(`Invalid address prefix for ${network} network: ${trimmedAddress}`);
+      throw new Error(`Invalid address prefix for ${network} network: ${trimmedAddress}`, { cause: error });
     }
     
     if (errorMessage.includes('too short') || errorMessage.includes('too long')) {
-      throw new Error(`Invalid address length for ${network}: ${trimmedAddress}`);
+      throw new Error(`Invalid address length for ${network}: ${trimmedAddress}`, { cause: error });
     }
     
     // Generic invalid address error
-    throw new Error(`Invalid Bitcoin address for ${network} network: ${trimmedAddress} (${errorMessage})`);
+    throw new Error(`Invalid Bitcoin address for ${network} network: ${trimmedAddress} (${errorMessage})`, { cause: error });
   }
 }
 

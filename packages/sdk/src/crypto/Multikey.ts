@@ -142,7 +142,7 @@ export function validateMultikeyFormat(
     throw new Error(
       `Invalid multibase key format. Keys must use multicodec headers. Decode error: ${
         error instanceof Error ? error.message : String(error)
-      }`
+      }`, { cause: error }
     );
   }
 }
