@@ -1959,6 +1959,17 @@ export class OriginalsSDK {
     }
   }
 
+  /** D25: no bundled parent log holds a refused entry or pins a refused version. */
+  private async noWithheldParents(parents: ReadonlyArray<{ did: string; log: string }>): Promise<void> {
+    for (const p of parents) {
+      const withheld = await this.withheldVersions(p.did);
+      if (versionIds(p.log).some((id) => withheld.has(id))) {
+        sdkError("incomplete-evidence", "PARENT_VERSION_REFUSED", `the parent log of ${p.did} holds an entry a shared host refused (P6.8, D25)`);
+      }
+      await this.noWithheldPins(p.log);
+    }
+  }
+
   /** A held log after settling any refusal in it (D25), or undefined when this store holds none. */
   private async settledLog(did: string): Promise<string | undefined> {
     await this.settleRefused(did);
@@ -1966,11 +1977,15 @@ export class OriginalsSDK {
   }
 
   /**
-   * One local decision at a time per Original in this SDK: a refusal and a local commit of the same
-   * candidate can never interleave, so a version is never both refused and committed (P6.8).
+   * One local decision at a time in this SDK, across all Originals: a refusal and a local commit,
+   * import, send or export can never interleave, even when they concern related Originals (a parent
+   * and its child), so a version is never both refused and used (P6.8, D25). Host calls and `authors`
+   * resolvers always run outside it, and no locked section takes it again, so it cannot deadlock.
+   * `did` names the Original concerned; the lock itself is shared.
    */
   private readonly decisions = new Map<string, Promise<unknown>>();
-  private exclusive<T>(did: string, fn: () => Promise<T>): Promise<T> {
+  private exclusive<T>(_did: string, fn: () => Promise<T>): Promise<T> {
+    const did = "*";
     const run = (this.decisions.get(did) ?? Promise.resolve()).then(fn);
     const settled = run.then(() => undefined, () => undefined);
     this.decisions.set(did, settled);
@@ -2316,6 +2331,7 @@ export class OriginalsSDK {
       // Its parent refused meanwhile: the candidate is blocked by that refusal too (D25).
       if (candidate.parent !== null) await this.notRefused(did, candidate.parent);
       await this.notPinnedToWithheld(candidate);
+      await this.noWithheldParents(sending.parents ?? []);
     });
     const answer = checkAnswer(await host.submit(sending), did);
     const finish = await this.exclusive(did, () => this.decideSubmission(candidate, answer));
@@ -2595,19 +2611,16 @@ export class OriginalsSDK {
       completeness: missing.length === 0 ? "complete" : "partial",
       missing,
     };
-    // D25: refused while this was assembled (another call's answer during the reads above): never exported.
-    const withheld = await this.withheldVersions(did);
-    if (versionIds(prefix).some((id) => withheld.has(id))) {
-      sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `${view.checkpoint} is not a verified checkpoint of ${did}: a shared host refused an entry in it (P6.8, D25)`);
-    }
-    await this.noWithheldPins(prefix);
-    for (const p of parents) {
-      const withheldThere = await this.withheldVersions(p.did);
-      if (versionIds(p.log).some((id) => withheldThere.has(id))) {
-        sdkError("incomplete-evidence", "PARENT_VERSION_REFUSED", `the parent log of ${p.did} holds an entry a shared host refused (P6.8, D25)`);
+    // D25: refused while this was assembled (another call's answer during the reads above): never
+    // exported. Checked under the lock, so no refusal lands part-way through the checks.
+    await this.exclusive(did, async () => {
+      const withheld = await this.withheldVersions(did);
+      if (versionIds(prefix).some((id) => withheld.has(id))) {
+        sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `${view.checkpoint} is not a verified checkpoint of ${did}: a shared host refused an entry in it (P6.8, D25)`);
       }
-      await this.noWithheldPins(p.log);
-    }
+      await this.noWithheldPins(prefix);
+      await this.noWithheldParents(parents);
+    });
     return { bytes: writeEvidence({ manifest, log: prefix, authors, bytes, ...(parents.length > 0 ? { parents } : {}) }), manifest };
   }
 
