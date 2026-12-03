@@ -26,7 +26,7 @@ broadcast code is the code that ran og-test-1 and og-test-2.
 | Funding wallet | Any mainnet wallet Brian controls, any address type (Sparrow, Xverse, a hardware wallet, …) | Brian's wallet | Sends one payment |
 | One-time funding address | A taproot (P2TR, `bc1p…`) address that `prepare` derives from a fresh key | `$STATE/anchor-state.json`, mode 0600, on the machine running the CLI | Holds the payment until the reveal spends it |
 | Holder | Brian's ordinals-capable taproot (`bc1p…`) address | Brian's wallet | Receives the sat, with 1,000 sats of postage |
-| Author | `~/originals-keys/author-keys.json` (mode 0600); author DID `did:webvh:QmekpfVp…:originals.build:authors:og-test-1`, served at https://originals.build/authors/og-test-1/did.jsonl | That file | Never. It only signs the Original's entries |
+| Author | Brian's own author DID, `did:webvh:<SCID>:originals.build:authors:brian-richter`, served at https://originals.build/authors/brian-richter/did.jsonl (see "The author DID") | Brian's author key file, e.g. `~/originals-keys/brian-richter-keys.json` (mode 0600, `originals-og keygen`) | Never. It only signs the Original's entries |
 
 No private key is ever printed by the CLI, put in this repository or sent anywhere. Keep `$STATE` until
 the reveal confirms; it is the only copy of the funding key and the signed transactions.
@@ -40,12 +40,57 @@ the reveal confirms; it is the only copy of the funding key and the signed trans
 - **Metadata** is the CBOR of the Original's two signed entries: genesis, and the anchoring entry
   naming the sat. It holds no author history (D22).
 - **The Original** is a new did:og, named by its genesis entry. Its title is `--title`, and its
-  author is the author DID above.
+  author is Brian's DID, `did:webvh:<SCID>:originals.build:authors:brian-richter`.
 - **Size**, from og-test-2: a 226-byte body made a 2,376-byte envelope, in a 111 vB commit plus a
   723 vB reveal (834 vB). Each extra byte of body adds about 0.25 vB. `prepare` prints the exact size
   for the file you choose.
-- **Public and permanent:** the file, its title and metadata, and the author DID. `prepare` prints
+- **Public and permanent:** the file, its title and metadata, and the author DID (brian-richter). `prepare` prints
   this notice before any money moves.
+
+## The author DID: `authors/brian-richter` (decided 3 December 2026)
+
+Print is authored by Brian's own did:webvh, not og-test-1. Its log is published by a separate
+originals.build pull request (Originaux's draft, `apps/landing/authors/brian-richter/did.jsonl`),
+which is merged only with Brian's OK.
+
+**How the CLI points at it.** The CLI does not take a DID string. The `author` step creates the DID
+from the key file (`--key`) and `--name brian-richter`, and stores it in `$STATE`, along with the
+`did.jsonl` to serve. `prepare` and `fund` then sign as that DID, with that key file's assertion key.
+The SCID depends on the time it was created, so it has to happen once, in this order:
+
+1. Brian makes his key file: `node packages/sdk/dist/og/cli.js keygen --out ~/originals-keys/brian-richter-keys.json`.
+   Mode 0600; never share or commit it.
+2. Brian runs the `author` step (step 2 below) in the Print `$STATE`. It writes `$STATE/did.jsonl`
+   and stops at "Is it served at https://originals.build/authors/brian-richter/did.jsonl?". Answer
+   **no** for now: the record stays in `$STATE`, and re-running resumes from it.
+3. **That exact file**, byte for byte, is what the originals.build pull request serves at
+   `apps/landing/authors/brian-richter/did.jsonl`. If the pull request already carries a
+   `did.jsonl` made anywhere else, or from another key file, replace it with `$STATE/did.jsonl`:
+   the CLI refuses a served log that differs from the one it created, and a log made from another
+   key cannot be signed for.
+4. Brian OKs that pull request; it is merged and deployed.
+5. The read-only check below passes. Then re-run the `author` step and answer **yes**: it fetches
+   the log, verifies it, checks it is byte-for-byte `$STATE/did.jsonl`, and marks the author resolved.
+
+**What must be live before `prepare`, and again before `fund`:**
+- `https://originals.build/authors/brian-richter/did.jsonl` answers **HTTP 200** without a redirect,
+  served as `application/jsonl` (originals.build serves `apps/landing/authors/<name>/did.jsonl` this way).
+- The log verifies as `did:webvh:<SCID>:originals.build:authors:brian-richter`.
+- It is byte-for-byte the log in `$STATE`, the one the CLI signs as.
+
+The check is read-only (it fetches the URL and reads `$STATE/anchor-state.json`; it writes nothing):
+
+```sh
+node packages/sdk/scripts/check-author-log.mjs https://originals.build/authors/brian-richter/did.jsonl "$STATE"
+```
+
+Exit 0 prints `OK: … verifies, latest version …` and `OK: it is exactly the author log in $STATE`.
+Exit 2 prints `STOP: …` (the stop signs are below). Before the pull request is live, it prints
+`STOP: … answered HTTP 404`, which is expected and means: do not prepare.
+
+The log must stay served for good. Verifiers resolve the author from that URL, and it is never
+inscribed (D22). If it is removed later, the Print still exists on Bitcoin, but its author can no
+longer be checked.
 
 ## Cost (checked 2026-12-03 07:51 UTC)
 
@@ -83,11 +128,15 @@ bun packages/sdk/scripts/ord-quicknode-proxy.ts                # read-only; leav
 
 OG=(node packages/sdk/dist/og/cli.js anchor)
 STATE=~/originals-anchor/print-1                                # new, empty directory
-C=(--state "$STATE" --key ~/originals-keys/author-keys.json --network mainnet --ord http://127.0.0.1:8787)
+C=(--state "$STATE" --key ~/originals-keys/brian-richter-keys.json --network mainnet --ord http://127.0.0.1:8787)
 
-# 2. The author: reuse og-test-1 (already served). Copy its record into the new state. Read-only on the network.
+# 2. The author (see "The author DID"): creates Brian's DID from his key file, LOCALLY, and writes
+#    $STATE/did.jsonl. Answer "no" until that file is live on originals.build; then re-run and answer "yes".
 mkdir -p "$STATE" && chmod 700 "$STATE"
-node -e 'const fs=require("fs");const m=require(process.env.HOME+"/originals-anchor/mainnet-2/anchor-state.json");fs.writeFileSync(process.argv[1],JSON.stringify({version:1,network:"mainnet",author:m.author},null,2)+"\n",{mode:0o600})' "$STATE/anchor-state.json"
+"${OG[@]}" author "${C[@]}" --name brian-richter
+
+# 2b. Read-only: the author log is live, verifies, and is the one in $STATE. Must print OK twice.
+node packages/sdk/scripts/check-author-log.mjs https://originals.build/authors/brian-richter/did.jsonl "$STATE"
 
 # 3. Prepare: signs the genesis entry LOCALLY and writes the funding key to $STATE (0600).
 #    Prints the body, the permanence notice, the size, the fee and the funding address and amount.
@@ -108,7 +157,8 @@ node -e 'const fs=require("fs");const m=require(process.env.HOME+"/originals-anc
 # 5. Fund: waits for the funding output to confirm once, finds its first sat (refusing a sat that
 #    already carries an Originals inscription), checks the local copy, then ASKS:
 #    "Sign the anchoring entry for did:btco:<sat> and inscribe 1 inscription(s) on mainnet?". Type yes.
-#    It signs the anchoring entry. Nothing is sent.
+#    It signs the anchoring entry. Nothing is sent. Run 2b again first: it must still print OK twice.
+node packages/sdk/scripts/check-author-log.mjs https://originals.build/authors/brian-richter/did.jsonl "$STATE"
 "${OG[@]}" fund "${C[@]}"
 
 # 6. Broadcast: signs the commit and reveal (if not yet signed) and SENDS them. No further prompt
@@ -152,6 +202,8 @@ entries name. `last-run.json` holds txids, the sat and the report, and no keys.
 
 | Sign | When | Do |
 |---|---|---|
+| The author check (2b) prints `STOP`: not HTTP 200 (e.g. 404 before the originals.build pull request is live, or a redirect), not a did:webvh log, does not verify, or not byte-for-byte `$STATE/did.jsonl` | before `prepare`, and again before `fund` | Don't prepare, and don't fund. Fix the served file (it must be `$STATE/did.jsonl`, deployed). Re-run the check until it prints OK twice |
+| The `author` step keeps waiting ("the DID to resolve … not served yet", or "the served log differs from the one created") | step 2 | Same as above. Never re-create the author in a new `$STATE` after the log is published: that makes a different DID |
 | Fee rate above 10 sat/vB, or `prepare`'s total not what you expected | before funding | Don't fund. Delete `$STATE`, re-run `prepare` later or with `--fee-rate` |
 | The notice shows the wrong file, title or author | before funding | Don't fund. Delete `$STATE` and prepare again |
 | The funding wallet would spend an output holding inscriptions or rare sats | funding | Stop. Use coin control to spend plain bitcoin only |
@@ -171,5 +223,4 @@ inscription is permanent and cannot be removed.
 - What to Print: the file, its media type and its title (all public and permanent).
 - The holder address (`bc1p…`). og-test-1 and og-test-2 used `bc1p0gv9…3p3w`.
 - The fee rate: mempool.space's current rate (default) or a fixed `--fee-rate`.
-- The author: keep `og-test-1`, or publish an author DID under your own name first (`author` step,
-  then serve its `did.jsonl` on originals.build).
+- (Decided 3 December 2026: the author is Brian's own DID, `authors/brian-richter`; see "The author DID".)
