@@ -2073,7 +2073,11 @@ export class OriginalsSDK {
   /** A refused candidate is never signed, committed or submitted again (P6.8). */
   private async notRefused(did: string, versionId: string): Promise<void> {
     const refused = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === versionId);
-    if (refused) {
+    // A stale-parent record of a version that is accepted history (another signed copy was accepted)
+    // only keeps that copy's bytes: it does not refuse the accepted version (P6.8).
+    const accepted = refused?.historicalAuthorityReason === undefined && refused !== undefined
+      && versionIds((await this.store.get(did))?.log ?? "").includes(versionId);
+    if (refused && !accepted) {
       sdkError(refused.historicalAuthorityReason === undefined ? "stale-parent" : "unauthorized-key",
         "CANDIDATE_REFUSED", `${versionId} was refused by a shared host; reconcile it into a new candidate against the current head (P6.8)`);
     }
@@ -2513,6 +2517,14 @@ export class OriginalsSDK {
         if (candidate.line !== sameVersion.entry && !(sameVersion.copies ?? []).includes(candidate.line)) {
           await this.store.putRefused(did, { ...sameVersion, copies: [...(sameVersion.copies ?? []), candidate.line] });
         }
+        await this.clearPending(did, candidate.line);
+        const kept = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId)!;
+        return done({ status: "stale-parent", hostHead, refused: await this.hydrateRefused(did, kept) });
+      }
+      // Another signed copy of this version is local history, not these bytes: this copy is kept,
+      // labelled refused, beside it, and the answer is reported as the stale-parent it is (P6.8, D25).
+      if (committed && !historical && !lines(await this.stored(did)).includes(candidate.line)) {
+        await this.store.putRefused(did, record);
         await this.clearPending(did, candidate.line);
         const kept = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId)!;
         return done({ status: "stale-parent", hostHead, refused: await this.hydrateRefused(did, kept) });

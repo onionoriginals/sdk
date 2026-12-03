@@ -71,7 +71,7 @@ import type { AuthorDidEvidence, RetainedAnchor } from "@originals/vh/originals"
 import { hex } from "@scure/base";
 import type { InscriptionRecoveryRecord, InscriptionRecoveryStore } from "../bitcoin/inscription-recovery.js";
 import type { ClockStore } from "./bitcoin.js";
-import { headOf, higherVersion, refusedVersionId, staleHead, type CommitUpdate, type OriginalsStore, type StoredOriginal, type StoredPending, type StoredRefused } from "./store.js";
+import { headOf, higherVersion, mergeRefused, refusedVersionId, staleHead, type CommitUpdate, type OriginalsStore, type StoredOriginal, type StoredPending, type StoredRefused } from "./store.js";
 
 export interface FileStoreFaults {
   /** Called after the new log is durably written, before it replaces the old one. */
@@ -749,7 +749,9 @@ export class FileStore implements OriginalsStore {
       await fsyncDir(this.dirOf(did));
       const name = this.didFile(refusedVersionId(refused));
       const existing = await this.readText(join(dir, name));
-      if (existing === undefined || (JSON.parse(existing) as StoredRefused).entry === refused.entry) await this.writeAtomically(dir, name, JSON.stringify(refused));
+      // Merged, never replaced: a later write for this version cannot lose what the record held (D25).
+      const record = existing === undefined ? refused : mergeRefused(JSON.parse(existing) as StoredRefused, refused);
+      await this.writeAtomically(dir, name, JSON.stringify(record));
     }));
   }
 

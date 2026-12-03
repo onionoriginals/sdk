@@ -603,4 +603,34 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     const [kept] = await env.b.refused(env.did);
     expect([kept.line, ...kept.copies].sort()).toEqual([a.line, bLine].sort());
   });
+
+  test("review: refusal records merge, so no write order loses a copy, a descendant or a historical reason (D25)", async () => {
+    const store = new MemoryStore();
+    const base = { label: "refused" as const, parent: "1-p", hostHead: "1-p" };
+    const a = '{"versionId":"2-x","proof":[{"proofValue":"zA"}]}';
+    const b = '{"versionId":"2-x","proof":[{"proofValue":"zB"}]}';
+    await store.putRefused("did:vh:z", { ...base, entry: a, historicalAuthorityReason: "key-removed-since", descendants: ['{"versionId":"3-y"}'] });
+    await store.putRefused("did:vh:z", { ...base, entry: a });
+    await store.putRefused("did:vh:z", { ...base, entry: b });
+    const [r] = await store.getRefused("did:vh:z");
+    expect(r.entry).toBe(a);
+    expect(r.copies).toEqual([b]);
+    expect(r.descendants).toEqual(['{"versionId":"3-y"}']);
+    expect(r.historicalAuthorityReason).toBe("key-removed-since");
+  });
+
+  test("review: a stale-parent answer for a copy of a version another copy of which was accepted keeps its bytes and does not refuse the version (P6.8)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, accepted copy", author: env.author }), env.signer);
+    const bLine = a.line.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    const b = { ...a, line: bLine, entry: parseJson(bLine) as never };
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<{ status: string }>> }).decideSubmission.bind(env.b);
+    expect((await (await decide(a, { status: "accepted", checkpoint: a.versionId, head: a.versionId }))()).status).toBe("accepted");
+    expect((await (await decide(b, { status: "stale-parent", head: a.versionId }))()).status).toBe("stale-parent");
+    const [kept] = await env.b.refused(env.did);
+    expect([kept.line, ...kept.copies]).toContain(bLine);
+    // The accepted version stays accepted local history.
+    expect((await env.b.get(env.did)).checkpoint).toBe(a.versionId);
+    await (env.b as unknown as { notRefused(d: string, v: string): Promise<void> }).notRefused(env.did, a.versionId);
+  });
 });
