@@ -633,4 +633,23 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     expect((await env.b.get(env.did)).checkpoint).toBe(a.versionId);
     await (env.b as unknown as { notRefused(d: string, v: string): Promise<void> }).notRefused(env.did, a.versionId);
   });
+
+  test("review: a refused copy of an accepted version is never sent again, and a host log extending the accepted copy still imports (P6.8)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, accepted copy", author: env.author }), env.signer);
+    const bLine = a.line.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    const b = { ...a, line: bLine, entry: parseJson(bLine) as never };
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<{ status: string }>> }).decideSubmission.bind(env.b);
+    await (await decide(a, { status: "accepted", checkpoint: a.versionId, head: a.versionId }))();
+    await (await decide(b, { status: "stale-parent", head: a.versionId }))();
+    let sent = 0;
+    const counting: SharedHost = { accepted: (d) => env.host.accepted(d), async submit() { sent++; return { status: "stale-parent", head: a.versionId }; } };
+    await rejects(env.b.submit(b as never, counting), "stale-parent", "CANDIDATE_REFUSED");
+    expect(sent).toBe(0);
+    // Another device extends the accepted copy; importing that history is not a conflict.
+    const other = OriginalsSDK.create({ store: new MemoryStore(), authors: [env.alice.evidence()], clock: clock(Date.parse("2026-10-18T12:00:05Z")) });
+    await other.import((await env.b.package(env.did)).bytes);
+    await other.edit(env.did, { parent: a.versionId, name: "Harbor, C", author: env.author, signer: env.signer });
+    expect((await env.b.import((await other.package(env.did)).bytes)).status).toBe("imported");
+  });
 });

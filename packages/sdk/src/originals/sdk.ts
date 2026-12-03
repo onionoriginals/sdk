@@ -1964,6 +1964,15 @@ export class OriginalsSDK {
     }
   }
 
+  /** P6.8: these exact signed bytes were refused by a host, whatever became of their version. */
+  private async notRefusedCopy(did: string, candidate: SignedCandidate): Promise<void> {
+    const record = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId);
+    if (record && (record.entry === candidate.line || (record.copies ?? []).includes(candidate.line))) {
+      sdkError(record.historicalAuthorityReason === undefined ? "stale-parent" : "unauthorized-key", "CANDIDATE_REFUSED",
+        `this signed copy of ${candidate.versionId} was refused by a shared host and is never sent again (P6.8)`);
+    }
+  }
+
   /** D25: the versionIds of refused committed entries and of the entries they block. */
   private async withheldVersions(did: string): Promise<Set<string>> {
     const out = new Set<string>();
@@ -2408,6 +2417,7 @@ export class OriginalsSDK {
     // Refused meanwhile (another submit's answer while evidence was gathered): never sent (P6.8).
     await this.exclusive(did, async () => {
       await this.notRefused(did, candidate.versionId);
+      await this.notRefusedCopy(did, candidate);
       // Its parent refused meanwhile: the candidate is blocked by that refusal too (D25).
       if (candidate.parent !== null) await this.notRefused(did, candidate.parent);
       await this.notPinnedToWithheld(candidate);
@@ -2422,6 +2432,7 @@ export class OriginalsSDK {
   private async prepareSubmission(candidate: SignedCandidate): Promise<string> {
     const did = candidate.original;
     await this.notRefused(did, candidate.versionId);
+    await this.notRefusedCopy(did, candidate);
     await this.notPinnedToWithheld(candidate);
     const stored = await this.stored(did);
     const committed = lines(stored).includes(candidate.line);
@@ -3088,7 +3099,12 @@ export class OriginalsSDK {
       }
     }
     // A refused candidate is never history (P6.8): a log carrying one is kept as a branch, a fork (P6.6).
-    const refused = new Set((await this.store.getRefused(did)).map(refusedVersionId));
+    // A stale-parent record of a version that is already local history keeps another copy's bytes only;
+    // it does not make a log extending that history a fork (P6.8).
+    const localIds = new Set(local ? versionIds(local) : []);
+    const refused = new Set((await this.store.getRefused(did))
+      .filter((r) => r.historicalAuthorityReason !== undefined || !localIds.has(refusedVersionId(r)))
+      .map(refusedVersionId));
     if (incoming.some((id) => refused.has(id))) {
       await this.keepEvidence(contents, r, from);
       await this.store.putBranch(did, contents.log);
