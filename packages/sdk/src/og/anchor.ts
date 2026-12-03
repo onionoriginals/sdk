@@ -157,11 +157,11 @@ export async function stepAdoptAuthor(ctx: Ctx, url: string): Promise<AnchorStat
   const log = await fetchLog(url);
   if (log === null) throw new Error(`the author log is not served at ${url} (HTTP 200 required)`);
   let did: string;
-  try { did = (JSON.parse(log.split("\n")[0]!) as { state: { id: string } }).state.id; } catch { throw new Error(`${url} is not a did:webvh log`); }
+  try { did = (JSON.parse(log.split("\n")[0]) as { state: { id: string } }).state.id; } catch { throw new Error(`${url} is not a did:webvh log`); }
   const c = await checkAuthorLog(did, log);
   if (!c.ok) throw new Error(`the author log at ${url} does not verify: ${c.reason}`);
   if (didWebvhLogUrl(did) !== url) throw new Error(`${did} is served from ${didWebvhLogUrl(did)}, not ${url}`);
-  const head = c.versions[c.versions.length - 1]!;
+  const head = c.versions[c.versions.length - 1];
   const { keys, warning } = readKeyFile(ctx.keyFile);
   if (warning) ctx.io.say(`Warning: ${warning}`);
   const methods = (head.document.verificationMethod ?? []) as Array<{ id: string; publicKeyMultibase?: string }>;
