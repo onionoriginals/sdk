@@ -334,6 +334,23 @@ export interface KeySignerOptions {
   confirm?: (display: string, summary: EntrySummary) => boolean | Promise<boolean>;
 }
 
+/** A deep, frozen copy of a signing request: plain JSON data only (P5.11). */
+function snapshotRequest(request: SigningRequest): SigningRequest {
+  let copy: unknown;
+  try {
+    copy = JSON.parse(JSON.stringify(request));
+  } catch {
+    refuse("the request is not plain data");
+  }
+  const freeze = (value: unknown): void => {
+    if (typeof value !== "object" || value === null || Object.isFrozen(value)) return;
+    Object.freeze(value);
+    for (const v of Object.values(value as Record<string, unknown>)) freeze(v);
+  };
+  freeze(copy);
+  return copy as SigningRequest;
+}
+
 /** A signer holding raw key bytes. For tests and local custody. */
 export function keySigner(options: KeySignerOptions): OriginalsSigner {
   if (!/^did:[a-z0-9]+:[^#]+#[^#]+$/.test(options.verificationMethod)) {
@@ -345,9 +362,12 @@ export function keySigner(options: KeySignerOptions): OriginalsSigner {
     verificationMethod: options.verificationMethod,
     cryptosuite,
     sign: async (request) => {
-      const derived = checkRequest(request, options.verificationMethod, cryptosuite);
+      // The request is the caller's: snapshot it once (getters run once), frozen, and check, show and
+      // sign only that snapshot, so nothing can change what is signed while `confirm` is awaited.
+      const snapshot = snapshotRequest(request);
+      const derived = checkRequest(snapshot, options.verificationMethod, cryptosuite);
       if (options.confirm && !(await options.confirm(describeEntry(derived), derived))) refuse("the signer declined");
-      return key.sign(proofHashData(request.entry, request.proofOptions));
+      return key.sign(proofHashData(snapshot.entry, snapshot.proofOptions));
     },
   };
 }

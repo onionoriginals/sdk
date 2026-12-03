@@ -24,6 +24,35 @@ function fromMultikeyType(type: MultikeyType): KeyType {
         throw new Error('Unsupported key type');
 }
 
+type Relationship = NonNullable<DIDDocument['capabilityInvocation']>;
+
+/**
+ * After a rotation or recovery, no relationship array may reference a retired key. In capabilityInvocation
+ * and capabilityDelegation, retired references are replaced by the new key; keyAgreement keeps
+ * only entries that are not a retired key (a string reference or an embedded method with its id). A
+ * relative reference ("#key-0") is compared against the DID it belongs to. Other entries are kept.
+ */
+function retireOldKeys(updated: DIDDocument, original: DIDDocument, retiredIds: string[], newKeyId: string): void {
+	const absolute = (id: string) => (id.startsWith('#') ? `${original.id}${id}` : id);
+	const retired = new Set(retiredIds.map(absolute));
+	const isRetired = (entry: string | { id?: unknown }) =>
+		typeof entry === 'string' ? retired.has(absolute(entry)) : typeof entry?.id === 'string' && retired.has(absolute(entry.id));
+	const keep = (list: Relationship) => list.filter((entry) => !isRetired(entry as string | { id?: unknown }));
+	for (const name of ['capabilityInvocation', 'capabilityDelegation'] as const) {
+		const list = original[name];
+		if (!list) continue;
+		const kept = keep(list);
+		// Only an array that referenced a retired key is re-pointed; one that never did is kept as it is.
+		updated[name] = kept.length === list.length ? list
+			: [...kept.filter((e) => !(typeof e === 'string' && absolute(e) === newKeyId)), newKeyId];
+	}
+	if (original.keyAgreement) {
+		const kept = keep(original.keyAgreement);
+		if (kept.length > 0) updated.keyAgreement = kept;
+		else delete updated.keyAgreement;
+	}
+}
+
 export class KeyManager {
 	constructor() {
 		// Noble crypto libraries are initialized via noble-init.ts (imported at SDK entry point)
@@ -106,16 +135,9 @@ export class KeyManager {
 			assertionMethod: [newKeyReference]
 		};
 
-		// Preserve other properties if they exist
-		if (didDoc.keyAgreement) {
-			updated.keyAgreement = didDoc.keyAgreement;
-		}
-		if (didDoc.capabilityInvocation) {
-			updated.capabilityInvocation = didDoc.capabilityInvocation;
-		}
-		if (didDoc.capabilityDelegation) {
-			updated.capabilityDelegation = didDoc.capabilityDelegation;
-		}
+		// No relationship may still reference a revoked key: capabilities move to the new key, and old
+		// key agreement entries are dropped. The revoked methods stay in verificationMethod, annotated.
+		retireOldKeys(updated, didDoc, existingKeys.map(vm => vm.id), newKeyReference);
 		if (didDoc.service) {
 			updated.service = didDoc.service;
 		}
@@ -188,16 +210,8 @@ export class KeyManager {
 			assertionMethod: [newKeyId]
 		};
 
-		// Preserve other properties
-		if (didDoc.keyAgreement) {
-			updatedDidDocument.keyAgreement = didDoc.keyAgreement;
-		}
-		if (didDoc.capabilityInvocation) {
-			updatedDidDocument.capabilityInvocation = didDoc.capabilityInvocation;
-		}
-		if (didDoc.capabilityDelegation) {
-			updatedDidDocument.capabilityDelegation = didDoc.capabilityDelegation;
-		}
+		// No relationship may still reference a compromised key (see rotateKeys).
+		retireOldKeys(updatedDidDocument, didDoc, previousVerificationMethodIds, newKeyId);
 		if (didDoc.service) {
 			updatedDidDocument.service = didDoc.service;
 		}
