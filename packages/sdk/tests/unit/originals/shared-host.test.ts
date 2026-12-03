@@ -652,4 +652,22 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     await other.edit(env.did, { parent: a.versionId, name: "Harbor, C", author: env.author, signer: env.signer });
     expect((await env.b.import((await other.package(env.did)).bytes)).status).toBe("imported");
   });
+
+  test("review: a log carrying the exact refused copy is never imported as history, even when its version is (P6.8)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, accepted copy", author: env.author }), env.signer);
+    const bLine = a.line.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    const b = { ...a, line: bLine, entry: parseJson(bLine) as never };
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<{ status: string }>> }).decideSubmission.bind(env.b);
+    await (await decide(a, { status: "accepted", checkpoint: a.versionId, head: a.versionId }))();
+    await (await decide(b, { status: "stale-parent", head: a.versionId }))();
+    const storeImport = (env.b as unknown as { storeImportLocked(c: unknown, r: unknown, f: string, d: string, ids: string[], m: boolean): Promise<string> }).storeImportLocked.bind(env.b);
+    const local = await env.b.committedLog(env.did);
+    // B followed by a further entry C, as a host log extending the refused copy would be.
+    const withB = `${local.replace(a.line, bLine)}{"versionId":"3-QmC","state":{}}\n`;
+    const ids = withB.trimEnd().split("\n").map((l) => JSON.parse(l).versionId as string);
+    const status = await storeImport({ log: withB, authors: [], bytes: new Map() }, { original: env.did, retain: { authors: {} } }, "host", env.did, ids, false).catch((e: Error) => `threw: ${e.message}`);
+    expect(status).not.toBe("imported");
+    expect((await env.b.committedLog(env.did)).includes(bLine)).toBe(false);
+  });
 });

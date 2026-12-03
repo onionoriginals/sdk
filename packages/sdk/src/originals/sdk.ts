@@ -3105,7 +3105,12 @@ export class OriginalsSDK {
     const refused = new Set((await this.store.getRefused(did))
       .filter((r) => r.historicalAuthorityReason !== undefined || !localIds.has(refusedVersionId(r)))
       .map(refusedVersionId));
-    if (incoming.some((id) => refused.has(id))) {
+    // Exact refused bytes are never history, even for a version another copy of which is (P6.8).
+    const records = await this.store.getRefused(did);
+    const refusedLines = new Set(records.flatMap((r) => [r.entry, ...(r.copies ?? [])]));
+    const localLines = new Set(local ? lines(local) : []);
+    const carriesRefusedCopy = lines(contents.log).some((line) => refusedLines.has(line) && !localLines.has(line));
+    if (carriesRefusedCopy || incoming.some((id) => refused.has(id))) {
       await this.keepEvidence(contents, r, from);
       await this.store.putBranch(did, contents.log);
       return result("conflict");
