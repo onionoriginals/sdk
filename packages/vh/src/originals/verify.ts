@@ -722,7 +722,7 @@ async function verifyWith(options: VerifyOriginalOptions, cache: ParentCache): P
   if (options.log === undefined && !onSats) throw new OriginalsError("incomplete-evidence", "LOG_MISSING", "neither an asset log nor Bitcoin evidence was supplied");
   let input: string | unknown[] = options.log ?? [];
   let assembly: Awaited<ReturnType<typeof assembleFromBitcoin>> | null = null;
-  let raw: unknown[] | null = null;
+  let raw: unknown[] | null;
   try {
     if (typeof options.log === "string") checkLogForm(options.log);
     raw = options.log === undefined ? null : typeof options.log === "string" ? parseLog(options.log) : options.log;

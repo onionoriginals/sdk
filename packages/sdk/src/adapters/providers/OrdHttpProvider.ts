@@ -71,7 +71,7 @@ async function fetchBytesWithLimit(url: string, maxBytes: number, init?: Record<
     return { ok: res.ok, bytes };
   } catch (err) {
     if (err instanceof ResponseTooLargeError) {
-      throw new Error(`OrdHttpProvider: ${err.message}`);
+      throw new Error(`OrdHttpProvider: ${err.message}`, { cause: err });
     }
     throw err;
   }
@@ -198,7 +198,7 @@ export class OrdHttpProvider implements OrdinalsProvider {
       bytes = await readResponseBodyCapped(res, this.maxJsonBytes);
     } catch (err) {
       if (err instanceof ResponseTooLargeError) {
-        throw new Error(`OrdHttpProvider: /r/metadata ${err.message}`);
+        throw new Error(`OrdHttpProvider: /r/metadata ${err.message}`, { cause: err });
       }
       throw err;
     }

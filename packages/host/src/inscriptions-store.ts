@@ -820,7 +820,7 @@ export function createInscriptionsStore(opts: {
             return {} as DepositState;
           }
         })();
-        let pending = false;
+        let pending: boolean;
         try {
           pending = readAll(subOrgId).some(isPending);
         } catch {

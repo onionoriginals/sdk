@@ -52,6 +52,9 @@ export function deserializeDIDDocument(data: string): DIDDocument {
   try {
     parsed = JSON.parse(data);
   } catch (_error) {
+    // The parse error quotes the caller's input, which may hold private claims;
+    // keep it out of the thrown error.
+    // eslint-disable-next-line preserve-caught-error
     throw new Error('Invalid DID Document JSON');
   }
   // Runtime structure validation: never trust a cast over untrusted
@@ -77,6 +80,9 @@ export function deserializeCredential(data: string): VerifiableCredential {
   try {
     parsed = JSON.parse(data);
   } catch (_error) {
+    // The parse error quotes the caller's input, which may hold private claims;
+    // keep it out of the thrown error.
+    // eslint-disable-next-line preserve-caught-error
     throw new Error('Invalid Verifiable Credential JSON');
   }
   // Runtime structure validation: never trust a cast over untrusted
@@ -118,6 +124,9 @@ export async function canonicalizeDocument(
     return result;
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
+    // The canonicalizer's error object can carry the document being
+    // canonicalized; keep only its message.
+    // eslint-disable-next-line preserve-caught-error
     throw new Error(`Failed to canonicalize document: ${message}`);
   }
 }
