@@ -37,6 +37,19 @@ export interface InscriptionRead {
   contentType?: string | null;
 }
 
+/** The current output reported by a sat index, not evidence of spending authority. */
+export interface SatReadHolder {
+  address: string | null;
+  outpoint: string;
+}
+
+/** Canonical Bitcoin txid:vout; a vout names a uint32 transaction output index. */
+export function isOutputOutpoint(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = /^([0-9a-f]{64}):(0|[1-9][0-9]{0,9})$/.exec(value);
+  return match?.[0] === value && match[1] !== "0".repeat(64) && Number(match[2]) <= 0xffffffff;
+}
+
 /** Everything one index read for one sat at the tip (P9.31). */
 export interface SatRead {
   /** The did:btco DID of the sat. */
@@ -46,8 +59,10 @@ export interface SatRead {
   /** True when this is the sat's complete inscription list at the tip (P9.35). */
   complete: boolean;
   inscriptions: InscriptionRead[];
-  /** The address holding the sat at the tip, when the read includes it (P9.11). */
-  holder?: string | null;
+  /** An explicit read tip, when known. Without it the caller supplies the evidence set’s tip context. */
+  tip?: Tip;
+  /** Output observed at the read tip; null means no output was observed. */
+  holder?: SatReadHolder | null;
 }
 
 export type EvidenceInput = (
@@ -130,7 +145,7 @@ export interface SignerLabel {
 export const DIAGNOSTIC_CODES = [
   "target-missing", "resource-missing", "resource-mismatch", "signer-history-missing", "signer-version-missing",
   "proof-unchecked", "entry-rejected", "anchoring-sat-not-read", "signer-sat-not-read",
-  "inscription-unverifiable", "publication-waiting", "input-unusable", "insufficient-depth",
+  "inscription-unverifiable", "publication-waiting", "input-unusable", "insufficient-depth", "signer-sat-with-holder",
 ] as const;
 export type DiagnosticCode = (typeof DIAGNOSTIC_CODES)[number];
 
@@ -144,7 +159,7 @@ export interface Diagnostic {
    * signer-history-missing P5.6, signer-version-missing P7.8, proof-unchecked P7.19, entry-rejected the
    * failing rule, anchoring-sat-not-read P7.14 (not read at all), P9.17 (read, not in full) or P9.10 (the
    * indexes disagree), signer-sat-not-read P9.35, inscription-unverifiable P9.15, publication-waiting
-   * P9.36, input-unusable P7.17, insufficient-depth P7.22.
+   * P9.36, input-unusable P7.17, insufficient-depth P7.22, signer-sat-with-holder P5.13.
    */
   rule: string;
   item: { kind: "resource" | "signer" | "entry" | "sat" | "inscription" | "input"; id: string; versionId?: string };
@@ -187,6 +202,16 @@ export interface ReportInput {
   digest: string;
 }
 
+export type MissingAnchorEvidence =
+  | { kind: "signer"; id: string; versionId?: string }
+  | { kind: "sat"; id: string };
+
+export interface UndecidedEarlierAnchor {
+  inscription: string;
+  sat: string;
+  missing: MissingAnchorEvidence[];
+}
+
 export interface Report {
   type: "OriginalsVerificationReport";
   profile: string;
@@ -199,8 +224,9 @@ export interface Report {
   diagnostics: Diagnostic[];
   bitcoin?: {
     sat: string;
-    holder: { address: string | null; uniqueness: "provisional" | { "established-through": number } };
+    holder: { address: string | null; outpoint: string | null; uniqueness: "provisional" | { "established-through": number } };
     conflictingAnchors: Array<{ sat: string; inscription: string }>;
+    undecidedEarlierAnchors: UndecidedEarlierAnchor[];
     unverifiable: Array<{ inscription: string; did: string; versionId: string }>;
     waiting: Array<{ inscription: string; waitsOn: string }>;
   };
@@ -222,7 +248,11 @@ export function outcomeOf(a: Omit<Axes, "outcome">): Outcome {
 
 /** P7.22: the default acceptance check. */
 export function defaultCheck(report: Report): boolean {
-  const a = report.axes as Axes;
+  return defaultCheckAxes(report.axes);
+}
+
+function defaultCheckAxes(axes: Report["axes"]): boolean {
+  const a = axes as Axes;
   return a.outcome === "verified" && a.history === "valid" && a.authority === "current" && (a.state === "current" || a.state === "valid-as-of");
 }
 
@@ -238,7 +268,46 @@ export function transferCheck(report: Report): boolean {
   const a = report.axes as Axes;
   return defaultCheck(report) && a.bitcoin === "anchored" && !!report.bitcoin &&
     report.bitcoin.unverifiable.length === 0 && report.bitcoin.waiting.length === 0 && report.bitcoin.conflictingAnchors.length === 0 &&
+    Array.isArray(report.bitcoin.undecidedEarlierAnchors) && report.bitcoin.undecidedEarlierAnchors.length === 0 &&
     !report.diagnostics.some((d) => d.code === "insufficient-depth");
+}
+
+/** SDK-layer result, not a member of the P14.25 report. */
+export type BuyerTransferResult =
+  | { status: "passes" | "fails" }
+  | { status: "unavailable"; reason: "reverify-report" | "classification-budget-exhausted" };
+
+export function buyerTransferResult(report: Report): BuyerTransferResult {
+  if (report.bitcoin && !Array.isArray(report.bitcoin.undecidedEarlierAnchors)) {
+    return { status: "unavailable", reason: "reverify-report" };
+  }
+  return { status: transferCheck(report) ? "passes" : "fails" };
+}
+
+/** Purchase API wrapper. The unavailable branch contains no partial report or P14.25 fields. */
+export type BuyerVerificationResult =
+  | { status: "available"; report: Report; defaultPassed: boolean }
+  | { status: "unavailable"; reason: "classification-budget-exhausted"; defaultPassed: boolean };
+
+export function verifiedBuyerReport(report: Report): BuyerVerificationResult {
+  return { status: "available", report, defaultPassed: defaultCheck(report) };
+}
+
+export function unavailableBuyerReport(axes: Report["axes"]): BuyerVerificationResult {
+  return { status: "unavailable", reason: "classification-budget-exhausted", defaultPassed: defaultCheckAxes(axes) };
+}
+
+/** Report-only callers fail explicitly rather than getting partial data with a conforming type. */
+export class BuyerVerificationUnavailableError extends Error {
+  constructor(readonly result: Extract<BuyerVerificationResult, { status: "unavailable" }>) {
+    super("Buyer evidence classification did not complete; use the explicit unavailable result.");
+    this.name = "BuyerVerificationUnavailableError";
+  }
+}
+
+export function requireVerificationReport(result: BuyerVerificationResult): Report {
+  if (result.status === "unavailable") throw new BuyerVerificationUnavailableError(result);
+  return result.report;
 }
 
 const AXIS_VALUES: Record<keyof Axes, readonly string[]> = {

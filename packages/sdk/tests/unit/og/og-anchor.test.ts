@@ -165,7 +165,7 @@ describe('describing the transfer check (P7.22, T7-074)', () => {
     type: 'OriginalsVerificationReport', profile: 'og:1.0-draft.1', original: 'did:og:x', checkpoint: '2-x', evidence: { inputs: [], network: 'regtest', tip: { height: 120, hash: 'h' }, depth: 1 },
     axes: { outcome: 'verified', binding: 'bound', history: 'valid', identity: 'complete', authority: 'current', state: 'current', lifecycle, availability: 'complete', offline: 'self-contained', bitcoin: 'anchored' },
     entries: [], signers: [], diagnostics: diagnostics.map((d) => ({ ...d, rule: 'P7.22', reason: '' })),
-    bitcoin: { sat: 'did:btco:reg:5', holder: { address: 'bcrt1pnew', uniqueness: 'provisional' }, conflictingAnchors: [], unverifiable: [], waiting: [] },
+    bitcoin: { sat: 'did:btco:reg:5', holder: { address: 'bcrt1pnew', outpoint: null, uniqueness: 'provisional' }, conflictingAnchors: [], undecidedEarlierAnchors: [], unverifiable: [], waiting: [] },
   }) as never;
 
   test('it is a check on the publication history, never 6 confirmations of the transfer', () => {
@@ -179,6 +179,12 @@ describe('describing the transfer check (P7.22, T7-074)', () => {
   test('T7-080: deactivation is shown next to a passing transfer verdict', () => {
     expect(describeTransferCheck(report([], 'deactivated'))).toContain('passes. The Original is deactivated.');
     expect(describeTransferCheck(report([]))).not.toContain('deactivated');
+  });
+
+  test('pending or legacy classification cannot be presented as a passing transfer', () => {
+    const legacy = report([]);
+    Reflect.deleteProperty(legacy.bitcoin!, 'undecidedEarlierAnchors');
+    expect(describeTransferCheck(legacy)).toContain('unavailable: reverify the supplied evidence');
   });
 
   test('a shallow publication fails it and is named', () => {

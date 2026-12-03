@@ -1,7 +1,7 @@
 // More §9 rows on Bitcoin (P9.15, P9.16, P9.17, P9.30, P9.31, P9.36): bodies after the anchor,
 // competing anchors, the P9.15 table's rows for unverifiable and mismatched signer versions.
 import { describe, expect, test } from 'bun:test';
-import { buildPublication, encodeEnvelope, encodeMetadata, presentationWarnings, resourceDigest, verifyOriginal, type OgEntry } from '../src/og/index.js';
+import { buildPublication, encodeEnvelope, encodeMetadata, resourceDigest, verifyOriginal, type OgEntry } from '../src/og/index.js';
 import { anchoring, Chain, history, publication } from './helpers/og-chain.js';
 import { seeded, WebvhAuthor } from './helpers/originals.js';
 import { axes, enc, labelOf, res, webvhSigner, World, type Signer } from './helpers/og-world.js';
@@ -217,34 +217,6 @@ describe('competing anchors (P9.16)', () => {
     const r = await verifyOriginal(chain.evidence(w.did));
     expect(r.bitcoin?.sat).toBe(SAT2);
     expect(r.checkpoint).toBe(b.versionId);
-  });
-
-  test('T9-145(b): an earlier anchoring publication on another sat with a did:btco signer whose sat is not read in full is ignored: the later valid one is anchored, nothing listed, uniqueness provisional', async () => {
-    const chain = new Chain();
-    const { editor } = btcoEditor(chain);
-    const w = await World.create();
-    const g = await w.entry((s) => { s.asset.editors = [{ did: EDITOR_SAT, name: true, metadata: false, resource: false }]; });
-    const byEditor = await w.entry((s) => { s.asset.name = 'by editor'; }, { by: editor, editor: true });
-    const a = await w.entry((s) => { s.asset.aliases = [SAT]; s.asset.body = 'none'; });
-    const b = await w.entry((s) => { s.asset.aliases = [SAT2]; s.asset.body = 'none'; }, { parent: g, push: false });
-    // Both after the editor's did:btco version, so it precedes them in chain order (P5.13).
-    chain.publish(SAT, anchoring(w, { entries: [w.entries[0], g, byEditor, a] }), { height: 250 });
-    chain.publish(SAT2, anchoring(w, { entries: [w.entries[0], g, b] }), { height: 260 });
-    chain.height = 270;
-    const [first] = chain.sats.get(SAT)!.slice(-1);
-    const r = await verifyOriginal(chain.evidence(w.did, { reads: [chain.read(SAT), chain.read(SAT2), chain.read(EDITOR_SAT, 'ord-a', false)], originalsIndex: { name: 'og-index', through: 265 } }));
-    expect(axes(r)).toMatchObject({ bitcoin: 'anchored', outcome: 'verified', state: 'current' });
-    expect(r.bitcoin?.sat).toBe(SAT2);
-    expect(r.checkpoint).toBe(b.versionId);
-    expect(r.bitcoin?.unverifiable).toEqual([]);
-    expect(r.bitcoin?.holder.uniqueness).toBe('provisional');
-    expect(r.diagnostics.map((d) => d.code)).not.toContain('inscription-unverifiable');
-    expect(r.diagnostics.map((d) => d.code)).not.toContain('signer-sat-not-read');
-    // T9-153: the ignored earlier claim is shown beside the report, with the sat it lacks.
-    expect(presentationWarnings(r)).toEqual([expect.objectContaining({ code: 'earlier-claim-unchecked', sat: SAT, inscription: first.id, missing: [expect.objectContaining({ missing: 'sat' })] })]);
-    const decided = await verifyOriginal(chain.evidence(w.did));
-    expect(decided.bitcoin?.sat).toBe(SAT);
-    expect(presentationWarnings(decided)).toEqual([]);
   });
 
   test('T9-106: after anchoring, an editor entry and the revoking author entry with the same parent: the first in chain order is accepted, the other ignored', async () => {
