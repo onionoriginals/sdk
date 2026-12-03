@@ -4,7 +4,8 @@
 did:og Original (og:1.0-draft.1), inscribes it on its own sat with the file in full, and verifies it
 back from Bitcoin. There is no separate "Print" feature in this repository or in originals.build;
 this is that flow. The owner runs every mainnet step: nobody else funds, signs or broadcasts.
-**Never use `anchor run` on mainnet**: it chains every step; this runbook runs them one at a time.
+**`anchor run` is refused on mainnet** (the CLI stops before anything runs): it would chain every step.
+This runbook runs them one at a time.
 
 ## What is proven, and what is not
 
@@ -103,16 +104,25 @@ Brian: "Use the live fee rate, stop if it's over 10 sat/vB."
 
 - **Where the rate is set.** `prepare` reads the live rate (mempool.space `hourFee`) and locks it in;
   the funding amount and every signature depend on it. Do not pass `--fee-rate`.
-- **The hard stop**, `--max-fee-rate 10` on every step:
+- **The hard stop**, `--max-fee-rate 10` on every step. **On mainnet the CLI requires it**: every
+  `anchor` step without it, or with a value that isn't a positive number, stops before any network read.
+  A typo cannot drop it: `--max-fee-rate=10` (with `=`) and any unknown flag (e.g. `--max-feerate`) are
+  refused, never ignored.
   - `prepare` refuses to lock in a rate above 10. It writes no funding key and prints no address.
-  - `fund` reads the live rate again **before signing**; `broadcast` **before signing or sending**.
+  - `fund` and `broadcast` first check the **locked** rate, the one `prepare` saved, against the cap.
+    This catches a `$STATE` prepared without the cap or under a higher one. `STOP: the locked fee rate is
+    N sat/vB, above the limit …`: nothing is signed; that state cannot be inscribed under this cap, so use
+    Recovery.
+  - `fund` then reads the live rate again **before signing**; `broadcast` **before signing or sending**.
   - A stop prints `STOP: the live fee rate is N sat/vB, above the limit of 10 sat/vB; nothing was signed
     or sent`. Run the same step again later.
   - A rate that is missing or not a positive number (`STOP: the live fee rate is not a usable number`)
-    stops the same way. The cap never fails open.
+    stops the same way. The cap never fails open: on mainnet it is mandatory, it checks both the locked and
+    the live rate, and a misspelt or `=`-style flag is an error.
 - **Rose but still within 10:** `fund` and `broadcast` go ahead at the locked rate, and say so.
 - **After the commit is out:** once `broadcast` has sent it, or the network already holds it, a re-run only
-  resends the same signed transactions, with no rate check, so a spike never strands a commit.
+  resends the same signed transactions, with no rate check (live or locked), so a spike never strands a
+  commit.
 
 **Timing rule:**
 1. Check https://mempool.space/api/v1/fees/recommended: `hourFee` ≤ 10, before step 3.
@@ -142,9 +152,16 @@ At 846 vB:
 
 Two terminals, on the machine that holds `$AUTHOR_KEYS`. Both use **bash**: run `bash` first in each.
 In an interactive zsh, the `#` comments below are errors unless you `setopt interactive_comments`.
-**Paste one numbered step at a time**, and wait for it to finish. `fund` and `broadcast` read their answers
-from a real terminal (a TTY). They refuse piped input and anything typed or pasted before the question
-appears, so a pasted block that runs past them answers nothing.
+**Paste one numbered step at a time**, and wait for it to finish. Three steps ask for a typed `yes`:
+- `fund` (step 5): before it signs the anchoring entry.
+- `broadcast` (step 6), on mainnet: before the first send. It shows the commit txid, every reveal txid,
+  the holder, the total fee and the postage. A re-run that only resends a route already submitted does not
+  ask.
+- `sweep --send` (Recovery): before it sends.
+
+Each reads its answer from a real terminal (a TTY). On mainnet they refuse piped input and anything typed
+or pasted before the question appears, so a pasted block that runs past them answers nothing. `--yes`
+never answers them on mainnet.
 
 **Versions and the commit.**
 - **The commit:** run the exact commit Brian's run sheet pins, the head of #1103 when it was reviewed
@@ -270,9 +287,12 @@ hdiutil create -encryption AES-256 -fs APFS -srcfolder "$STATE" -volname print-1
 
 ```bash
 # 6. Broadcast. LAST CHANCE: re-read fund's summary above (the file, title, sat, holder, fee) first.
-#    Reads the live rate (stops above 10, signing and sending nothing). Otherwise it signs the commit and
-#    reveal (if not yet signed) and SENDS them, with no further prompt unless its route check warns.
-#    This is the point of no return. A re-run resends the same signed transactions; it never re-signs.
+#    Checks the locked and the live rate (stops above 10, signing and sending nothing), signs the commit
+#    and reveal (if not yet signed), runs its route check, then ASKS before the first send. It shows
+#    the commit txid, each reveal txid, the holder, the total fee and the postage. Compare the holder with
+#    the wallet screen, then type yes. Anything else stops it: "stopped before broadcast: nothing was sent".
+#    Yes SENDS them: the point of no return. A re-run resends the same signed transactions without
+#    asking; it never re-signs.
 "${OG[@]}" broadcast "${C[@]}"
 ```
 
@@ -321,7 +341,15 @@ an Original. `anchor sweep` sends everything at the funding address to an addres
 key in `$STATE` and never prints it.
 
 It is refused once a commit was sent or is seen by the network. In that case the funds are already on
-their way to the holder: finish with `broadcast`, and never sweep.
+their way to the holder: finish with `broadcast`, and never sweep. **The CLI checks this on the chain
+itself**, not only in `$STATE` (which a restored backup may not show):
+- every output it would spend must be unspent;
+- nothing may ever have been spent from the funding address (`spent_txo_count` 0, confirmed and
+  mempool).
+
+It checks both before showing the transaction, and again right before sending. If a check fails or
+cannot be made, it stops: `do not sweep: … Finish with broadcast, or ask`. Keep the manual guard (step 2
+below) as a second check.
 
 Without `--send` it only shows the transaction. With `--send` it asks first (type yes), sends, and marks
 `$STATE` finished. **`--send` must stay last on the line.** The CLI reads a bare word after a flag as

@@ -129,6 +129,12 @@ export function usableFeeRate(rate: unknown, when: string): number {
   return rate;
 }
 
+/** The rate locked in at prepare, refused when above the cap (`when` = "locked"): a state prepared without
+ *  the cap, or under a higher one, must not be signed under this one. */
+function lockedFeeRateWithinCap(ctx: Ctx, locked: number): void {
+  if (ctx.maxFeeRate !== undefined && locked > ctx.maxFeeRate) throw new FeeRateTooHighError(locked, ctx.maxFeeRate, "locked");
+}
+
 /** The live rate, refused when above the cap (`--max-fee-rate`); undefined when there is no cap. */
 async function liveFeeRateWithinCap(ctx: Ctx, when: string): Promise<number | undefined> {
   if (ctx.maxFeeRate === undefined) return undefined;
@@ -278,6 +284,7 @@ export async function stepFund(ctx: Ctx, opts: { yes?: boolean } = {}): Promise<
   if (!s.reveal || !s.original || !s.author) throw new Error("run prepare first");
   if (s.swept) throw new Error(`this state's funding was swept (${s.swept.txid}); start a new state directory`);
   const reveal = s.reveal;
+  lockedFeeRateWithinCap(ctx, reveal.feeRate);
   const want = BigInt(reveal.fundingAmount);
   if (!s.funding) {
     ctx.io.say(`Waiting for ${reveal.fundingAddress} to receive ${want} sats with one confirmation...`);
@@ -333,6 +340,25 @@ function bodyBytes(s: AnchorState, bytes: Uint8Array): Uint8Array | null {
 // Step 4: broadcast
 
 /**
+ * The chain, not the local state, decides whether a sweep is safe (a state restored from an early backup has no
+ * record of a commit): every input must be unspent, and nothing may ever have been spent from the funding
+ * address. Fails closed: a backend that cannot answer, or an error, refuses the sweep.
+ */
+async function sweepableOnChain(ctx: Ctx, fundingAddress: string, utxos: Array<{ txid: string; vout: number }>): Promise<void> {
+  const refuse = (why: string) => new Error(`do not sweep: ${why}. Finish with broadcast, or ask`);
+  const chain = ctx.chain;
+  if (!chain.isOutpointUnspent || !chain.addressSpentCount) throw refuse(`this chain backend (${chain.name}) cannot check what was spent from ${fundingAddress}`);
+  for (const u of utxos) {
+    let unspent: boolean;
+    try { unspent = await chain.isOutpointUnspent(u.txid, u.vout); } catch (e) { throw refuse(`whether ${u.txid}:${u.vout} is unspent could not be checked (${(e as Error).message})`); }
+    if (unspent !== true) throw refuse(`${u.txid}:${u.vout} is already spent`);
+  }
+  let spent: number;
+  try { spent = await chain.addressSpentCount(fundingAddress); } catch (e) { throw refuse(`what was spent from ${fundingAddress} could not be checked (${(e as Error).message})`); }
+  if (spent !== 0) throw refuse(`${spent} output(s) were already spent from ${fundingAddress} (a commit was probably broadcast)`);
+}
+
+/**
  * Recovery (runbook "Recovery"): send what the funding address holds back to `to`, when this state will not be
  * inscribed: funded then aborted, a short payment, or a sat that is already taken. Refused once a commit was
  * sent or is seen by the network: then the funds are already on their way to the holder; finish with broadcast.
@@ -348,6 +374,7 @@ export async function stepSweep(ctx: Ctx, opts: { to: string; feeRate?: number; 
   const rate = usableFeeRate(opts.feeRate ?? (await ctx.chain.feeRate()), opts.feeRate === undefined ? "live" : "requested");
   if (ctx.maxFeeRate !== undefined && rate > ctx.maxFeeRate) throw new FeeRateTooHighError(rate, ctx.maxFeeRate, opts.feeRate === undefined ? "live" : "requested");
   const utxos = await ctx.chain.utxos(s.reveal.fundingAddress);
+  await sweepableOnChain(ctx, s.reveal.fundingAddress, utxos);
   const tx = sweepTx({ secret: hex.decode(s.reveal.secretHex), network: ctx.network, inputs: utxos.map((u) => ({ txid: u.txid, vout: u.vout, amount: u.value })), to: opts.to, feeRate: rate });
   ctx.io.say(`Sweep: ${utxos.length} output(s) at ${s.reveal.fundingAddress}, ${utxos.reduce((a, u) => a + u.value, 0n)} sats in all:`);
   for (const u of utxos) ctx.io.say(`  ${u.txid}:${u.vout}  ${u.value} sats, ${u.confirmations} conf`);
@@ -357,6 +384,8 @@ export async function stepSweep(ctx: Ctx, opts: { to: string; feeRate?: number; 
     return { txid: tx.txid, amount: tx.amount, fee: tx.fee, sent: false };
   }
   if (!(await ctx.io.confirm(`Send ${tx.amount} sats to ${opts.to}? This ends this state: it will never inscribe.`))) throw new Error("stopped: nothing was sent");
+  // Again, right before sending: the chain may have moved while the question was open.
+  await sweepableOnChain(ctx, s.reveal.fundingAddress, utxos);
   await ctx.chain.broadcast(tx.hex);
   s.swept = { txid: tx.txid, to: opts.to, amount: tx.amount.toString(), at: new Date().toISOString() };
   saveState(ctx.stateDir, s);
@@ -384,6 +413,7 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
   const alreadySent = !!s.broadcast?.length
     || (ctx.maxFeeRate !== undefined && !!s.signed && (await ctx.chain.txConfirmations(s.signed.txids[0])) !== null);
   if (!alreadySent) {
+    lockedFeeRateWithinCap(ctx, s.reveal.feeRate);
     const live = await liveFeeRateWithinCap(ctx, "live");
     if (live !== undefined && live > s.reveal.feeRate) ctx.io.say(`Note: the live rate (${live} sat/vB) is above the rate locked in at prepare (${s.reveal.feeRate} sat/vB); the inscription may take longer to confirm.`);
   }
@@ -426,6 +456,21 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
     });
     s.routeApproval = { plan: prepared.fingerprint, observation };
     saveState(ctx.stateDir, s);
+  }
+  // Mainnet: a typed yes before the first send of the commit, with what is about to be spent and where the sat
+  // goes. A resend of a route already submitted (a local record, or the network holds the commit) does not ask:
+  // it never creates a new spend. --yes never answers it (the CLI's confirm ignores --yes on mainnet).
+  if (ctx.network === "mainnet" && !s.broadcast?.length && (await ctx.chain.txConfirmations(first)) === null) {
+    const fee = s.signed.fees.reduce((a, f) => a + BigInt(f), 0n);
+    const question = [
+      "Broadcast on mainnet. This is the point of no return: once sent, the inscription is permanent.",
+      `  commit  ${first}`,
+      ...s.signed.txids.slice(1).map((t, i) => `  reveal ${i + 1}/${s.signed!.txids.length - 1}  ${t}`),
+      `  the sat goes to the holder ${s.reveal.holder}`,
+      `  total fee ${fee} sats, postage ${s.signed.postage} sats`,
+      "Send these transactions now?",
+    ].join("\n");
+    if (!(await ctx.io.confirm(question))) throw new Error("stopped before broadcast: nothing was sent");
   }
   // Rebroadcasting the same transactions is a retry, never a re-signed entry (P9.6).
   s.broadcast ??= [];

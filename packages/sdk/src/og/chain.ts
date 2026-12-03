@@ -19,6 +19,8 @@ export interface ChainBackend {
   utxos(address: string): Promise<Utxo[]>;
   /** Confirm this exact outpoint is unspent, including pending spends when known. */
   isOutpointUnspent?(txid: string, vout: number): Promise<boolean>;
+  /** How many outputs were ever spent from this address, confirmed or in the mempool (sweep's guard). */
+  addressSpentCount?(address: string): Promise<number>;
   txHex(txid: string): Promise<string>;
   /** Confirmations of a transaction: 0 in the mempool, null when the backend does not see it. */
   txConfirmations(txid: string): Promise<number | null>;
@@ -73,6 +75,12 @@ export class EsploraBackend implements ChainBackend {
     const outspend = await this.get(`/tx/${txid}/outspend/${vout}`).then((r) => r.json()) as { spent?: unknown };
     return outspend.spent === false;
   }
+  async addressSpentCount(address: string): Promise<number> {
+    const a = (await this.get(`/address/${address}`).then((r) => r.json())) as { chain_stats?: { spent_txo_count?: unknown }; mempool_stats?: { spent_txo_count?: unknown } };
+    const chain = a.chain_stats?.spent_txo_count, mempool = a.mempool_stats?.spent_txo_count;
+    if (typeof chain !== "number" || typeof mempool !== "number") throw new Error(`no spent_txo_count for ${address}`);
+    return chain + mempool;
+  }
   txHex = (txid: string) => this.get(`/tx/${txid}/hex`).then((r) => r.text()).then((t) => t.trim());
   async txConfirmations(txid: string): Promise<number | null> {
     // Not /tx/<txid>/status: mempool.space answers it 200 {"confirmed":false} for a txid it has never seen
@@ -126,6 +134,23 @@ export class CoreRpcBackend implements ChainBackend {
   async isOutpointUnspent(txid: string, vout: number): Promise<boolean> {
     const out = await this.rpc<{ confirmations?: number } | null>("gettxout", [txid, vout, true]);
     return typeof out?.confirmations === "number" && out.confirmations > 0;
+  }
+  /**
+   * Core has no address index, so this scans every block and the mempool for inputs spending from `address`.
+   * Regtest only (a short chain); on any other chain it fails, and a sweep refuses (use --esplora).
+   */
+  async addressSpentCount(address: string): Promise<number> {
+    const info = await this.rpc<{ chain: string; blocks: number }>("getblockchaininfo");
+    if (info.chain !== "regtest") throw new Error(`Bitcoin Core RPC counts spends by scanning every block, which is supported on regtest only, not ${info.chain}; use --esplora`);
+    type Tx = { vin: Array<{ prevout?: { scriptPubKey?: { address?: string } } }> };
+    let n = 0;
+    const count = (tx: Tx) => { for (const i of tx.vin) if (i.prevout?.scriptPubKey?.address === address) n++; };
+    for (let h = 0; h <= info.blocks; h++) {
+      const block = await this.rpc<{ tx: Tx[] }>("getblock", [await this.rpc<string>("getblockhash", [h]), 3]);
+      block.tx.forEach(count);
+    }
+    for (const txid of await this.rpc<string[]>("getrawmempool")) count(await this.rpc<Tx>("getrawtransaction", [txid, 2]));
+    return n;
   }
   txHex = (txid: string) => this.rpc<string>("getrawtransaction", [txid, false]);
   async txConfirmations(txid: string): Promise<number | null> {

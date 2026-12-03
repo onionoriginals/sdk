@@ -11,11 +11,11 @@
 // Regtest only; nothing outside the temporary directory is written except the run record.
 import assert from 'node:assert/strict';
 import { OrdExplorer } from '../src/og/chain.js';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { generateKeyFile, readKeyFile } from '../src/og/keys.js';
 import { createAuthorDid } from '../src/og/author-did.js';
-import { FeeRateTooHighError, loadState, stepAdoptAuthor, stepAuthor, stepBroadcast, stepFund, stepPrepare, stepSweep, stepVerify, type Ctx } from '../src/og/anchor.js';
+import { FeeRateTooHighError, loadState, saveState, stepAdoptAuthor, stepAuthor, stepBroadcast, stepFund, stepPrepare, stepSweep, stepVerify, type Ctx } from '../src/og/anchor.js';
 import { freePort, sleep, startRegtest } from './og-regtest-harness.js';
 
 const image = process.argv.includes('--image');
@@ -207,6 +207,14 @@ async function main() {
     // Never once a commit was sent: the main run's state refuses a sweep.
     await assert.rejects(stepSweep(ctx, { to: holder }), /a commit from this state was sent/);
     log('recovery: a sweep is refused once a commit was sent');
+    // The same state as a 3b backup would restore it: no local record of the commit. The chain check refuses.
+    const restored = join(tmp, 'restored-3b');
+    mkdirSync(restored, { mode: 0o700 });
+    const early = loadState(stateDir, 'regtest');
+    delete early.signed; delete early.broadcast; delete early.routeApproval;
+    saveState(restored, early);
+    await assert.rejects(stepSweep({ ...ctx, stateDir: restored }, { to: holder, send: true }), /do not sweep: .*already spent.*Finish with broadcast, or ask/);
+    log('recovery: a state restored without the commit record is refused by the chain check (M2)');
     return results;
   }
   } finally {

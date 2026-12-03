@@ -25,7 +25,9 @@
  *   --holder <address>            the ordinals-capable address that receives the sat      (prepare, run)
  *   --fee-rate <sat/vB> --postage <sats>   default: the live rate (mempool.space hourFee) at prepare
  *   --max-fee-rate <sat/vB>       stop, before signing or sending, when the rate is above this: prepare checks the
- *                                 rate it locks in; fund and broadcast check the live rate again
+ *                                 rate it locks in; fund and broadcast check that locked rate and the live rate
+ *                                 again (required on mainnet)
+ * Flags are `--flag value`; `--flag=value` and unknown flags are refused. `anchor run` is refused on mainnet.
  *   --esplora <url>               default mempool.space for the network
  *   --rpc-url <url> --rpc-auth <user:pass>   Bitcoin Core RPC instead of Esplora (regtest)
  *   --ord <url>                   ord 0.29.x explorer (--index-sats); default ordinals.com on mainnet, required elsewhere
@@ -46,12 +48,34 @@ import { stepAdoptAuthor, stepAuthor, stepBroadcast, stepFund, stepPrepare, step
 import { checkBuyer, type BuyerCheck } from "./buyer.js";
 import { aliasSigningRequest, bundleEvidence, checkBundleAlias, describeAliasCheck, inspectBundle } from "./alias.js";
 
-function args(argv: string[]): { positional: string[]; flags: Map<string, string | true> } {
+/**
+ * Every flag this command reads. Anything else stops the command before it does anything: a misspelt
+ * safety flag (e.g. `--max-feerate`) must never be silently ignored.
+ */
+export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
+  // anchor
+  "state", "key", "network", "name", "adopt", "domain", "file", "media-type", "title", "body", "preview", "holder",
+  "fee-rate", "postage", "max-fee-rate", "esplora", "rpc-url", "rpc-auth", "ord", "out", "min-confirmations", "yes",
+  "to", "send", "poll-ms",
+  // buyer
+  "original", "sat", "expected-outpoint", "read-sats", "signer-logs", "json",
+  // alias
+  "bundle", "alias", "entry", "alias-log", "time",
+]);
+
+/**
+ * `--flag value` or a bare `--flag`. A word after a flag is its value; `--flag=value` is refused (it would
+ * otherwise read as an unknown flag named "flag=value"), and so is any flag not in KNOWN_FLAGS.
+ */
+export function args(argv: string[]): { positional: string[]; flags: Map<string, string | true> } {
   const positional: string[] = [];
   const flags = new Map<string, string | true>();
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith("--")) {
+      const name = a.slice(2);
+      if (name.includes("=")) throw new Error(`${a}: write --${name.slice(0, name.indexOf("="))} <value> (a space, not "=")`);
+      if (!KNOWN_FLAGS.has(name)) throw new Error(`unknown flag ${a}`);
       const next = argv[i + 1];
       if (next === undefined || next.startsWith("--")) flags.set(a.slice(2), true);
       else {
@@ -108,6 +132,12 @@ export async function main(argv: string[]): Promise<number> {
   }
   const network = need(flags, "network") as BitcoinNetwork;
   if (!["mainnet", "signet", "testnet", "regtest"].includes(network)) throw new Error(`unknown network ${network}`);
+  // Mainnet: checked before any network read, key read or state change.
+  if (network === "mainnet") {
+    if (step === "run") throw new Error("anchor run is refused on mainnet: run author, prepare, fund, broadcast and verify one at a time (docs/release/print-mainnet-runbook.md)");
+    if (!flags.has("max-fee-rate")) throw new Error("--max-fee-rate <sat/vB> is required on mainnet");
+    positiveNumber(flags.get("max-fee-rate"), "--max-fee-rate");
+  }
   const answers = confirmations(process.stdin, process.stdout, { mainnet: network === "mainnet" });
   const yes = flags.get("yes") === true;
   const ctx: Ctx = {
