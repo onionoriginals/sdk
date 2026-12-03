@@ -100,5 +100,15 @@ describe('T6-033 (P6.7, D25): the evidence behind a historical-authority refusal
     expect(second.status).toBe(422);
     expect(second.body).toMatchObject({ result: 'rejected', rule: 'P6.7', reason: 'key-removed-since' });
     expect(hosted('asset/did.jsonl')).toBe(head);
+    // A byte-distinct entry on the same parent, signed with the retired key, with only the older log.
+    const distinct = await sdk.sign(await sdk.prepareEdit(did, { parent: created.original.checkpoint, name: 'Harbor, other edit', author: author.ref }), author.signer);
+    let other: Submission | undefined;
+    await sdk.submit(distinct, { submit: (s) => { other = s; return Promise.reject(new Error('captured')); }, accepted: () => Promise.reject(new Error('unused')) }).catch(() => undefined);
+    if (!other) throw new Error('no submission captured');
+    expect(other.entry).not.toBe(submission.entry);
+    const third = await send(withLog(other, author.oldLog));
+    expect(third.status).toBe(422);
+    expect(third.body).toMatchObject({ result: 'rejected', rule: 'P6.7', reason: 'key-removed-since' });
+    expect(hosted('asset/did.jsonl')).toBe(head);
   });
 });

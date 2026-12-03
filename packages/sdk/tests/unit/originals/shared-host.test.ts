@@ -404,7 +404,11 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
   test("T6-032: the refusal persists, and a store a crash left with the refused entry on its main line is repaired on read (P6.8, D25)", async () => {
     const r = await committedRefusal();
     const reopened = OriginalsSDK.create({ store: r.storeB, authors: [r.alice.evidence()] });
-    expect((await reopened.refused(r.did))[0].historicalAuthorityReason).toBe("key-removed-since");
+    const [again] = await reopened.refused(r.did);
+    expect(again.historicalAuthorityReason).toBe("key-removed-since");
+    // The refused entry's held resource bytes stay retrievable (D25).
+    for (const [digest, bytes] of again.draft.bytes) expect(await reopened.resourceBytes(digest)).toEqual(bytes);
+    expect(again.draft.bytes.size).toBeGreaterThan(0);
     expect((await reopened.get(r.did)).checkpoint).toBe(r.parent);
     // As if the process stopped after recording the refusal, before the main line moved.
     const [record] = await r.storeB.getRefused(r.did);
