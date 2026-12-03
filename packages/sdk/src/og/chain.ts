@@ -34,14 +34,25 @@ export const MEMPOOL_SPACE: Readonly<Record<"mainnet" | "signet" | "testnet", st
   testnet: "https://mempool.space/testnet4/api",
 };
 
+/**
+ * The default ord explorer per network. Only mainnet has one: signet.ordinals.com and
+ * testnet4.ordinals.com no longer resolve (checked 2 December 2026), so signet and testnet need
+ * `--ord <url>` of an ord 0.29.x server run with --index-sats (OG-ANCHOR.md). ordinals.com itself
+ * answers scripts with a Cloudflare challenge at times; `--ord` overrides it too.
+ */
 export const ORD_EXPLORER: Readonly<Partial<Record<BitcoinNetwork, string>>> = {
   mainnet: "https://ordinals.com",
-  signet: "https://signet.ordinals.com",
-  testnet: "https://testnet4.ordinals.com",
 };
 
 async function ok(r: Response, what: string): Promise<Response> {
-  if (!r.ok) throw new Error(`${what}: HTTP ${r.status} ${(await r.text()).slice(0, 300)}`);
+  if (!r.ok) {
+    const body = await r.text();
+    // A bot challenge is not ord's answer: say what to do instead of dumping its HTML.
+    if (r.status === 403 && /just a moment|cf-chl|cloudflare/i.test(body)) {
+      throw new Error(`${what}: HTTP 403 from a Cloudflare challenge at ${r.url || "the explorer"}, which refuses scripts; run your own ord 0.29.x with --index-sats and pass --ord <url>`);
+    }
+    throw new Error(`${what}: HTTP ${r.status} ${body.slice(0, 300)}`);
+  }
   return r;
 }
 

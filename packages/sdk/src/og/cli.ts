@@ -5,7 +5,7 @@
  * without an explicit confirmation, and never prints the author's keys.
  *
  *   originals-og keygen --out <key file>
- *   originals-og anchor <author|prepare|fund|broadcast|verify|run> --state <dir> --key <key file> --network <mainnet|signet|regtest> [options]
+ *   originals-og anchor <author|prepare|fund|broadcast|verify|run> --state <dir> --key <key file> --network <mainnet|signet|testnet|regtest> [options]   (testnet is testnet4)
  *   originals-og alias <inspect|unsigned|verify> --bundle <bundle.zip> [options]
  *
  * Alias (a did:webvh alias for an existing did:og, from logs signed elsewhere; P3.6, P14.29). Takes no key,
@@ -23,7 +23,7 @@
  *   --fee-rate <sat/vB> --postage <sats>
  *   --esplora <url>               default mempool.space for the network
  *   --rpc-url <url> --rpc-auth <user:pass>   Bitcoin Core RPC instead of Esplora (regtest)
- *   --ord <url>                   ord 0.29.x explorer; default ordinals.com for the network
+ *   --ord <url>                   ord 0.29.x explorer (--index-sats); default ordinals.com on mainnet, required elsewhere
  *   --out <path>                  where verify writes last-run.json (default <state>/last-run.json)
  *   --min-confirmations <n>       confirmations of the final reveal verify waits for (default 6, so the publication
  *                                 history meets the transfer check's depth, P7.22; the sat transfer is not checked)
@@ -72,7 +72,7 @@ export function backendsFrom(flags: Map<string, string | true>, network: Bitcoin
   }
   const ordUrl = flags.get("ord");
   const ordBase = typeof ordUrl === "string" ? ordUrl : ORD_EXPLORER[network];
-  if (!ordBase) throw new Error("regtest needs --ord <url of an ord 0.29.x server>");
+  if (!ordBase) throw new Error(`${network} needs --ord <url of an ord 0.29.x server run with --index-sats>; there is no public default for it`);
   return { chain, ord: new OrdExplorer(ordBase.replace(/\/$/, "")) };
 }
 
