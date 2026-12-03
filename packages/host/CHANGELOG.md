@@ -1,5 +1,25 @@
 # @originals/host
 
+## 0.4.1
+
+### Patch Changes
+
+- 29b3f60: Lint with `@eslint/js` 10. Its recommended set adds `no-useless-assignment`
+  and `preserve-caught-error`: dead initial values before a `try` that assigns
+  on every path are removed, and errors rethrown from a `catch` now carry the
+  caught error as `cause`. Messages and error types are unchanged.
+- b56a9ef: TSP 1.0 direct mode for Multikey did:webvh handoff: new `@originals/tsp`, optional `tsp` transport on WebVH create/update, and opt-in host inbox POST routes. Published documents stay Multikey-only (no JsonWebKey2020 emission).
+- Updated dependencies [29b3f60]
+- Updated dependencies [82d9136]
+- Updated dependencies [d93e225]
+- Updated dependencies [b63e9a7]
+- Updated dependencies [6524009]
+- Updated dependencies [b56a9ef]
+- Updated dependencies [36dbe70]
+  - @originals/sdk@7.0.0
+  - @originals/vh@0.6.0
+  - @originals/tsp@0.2.0
+
 ## 0.4.0
 
 ### Minor Changes

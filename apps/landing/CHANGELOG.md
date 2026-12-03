@@ -1,5 +1,31 @@
 # @originals/landing
 
+## 0.5.3
+
+### Patch Changes
+
+- a1cd675: Update `fake-indexeddb` to 6.2.8 in the landing tests.
+- ec2bc76: Update `vite` to 8.3.8 for the landing build.
+- 6d751d8: Update `playwright-core` to 1.65.1 for the landing browser scripts.
+- 603b83c: Update `@turnkey/sdk-browser` to 8.8.0 for the landing session-key client.
+- ffb35a0: The install line is the untagged `npm install @originals/sdk` again, which
+  installs the latest npm release. The version note names the SDK version the
+  page is built from, read from `packages/sdk/package.json`, and warns off
+  `@next`, which still points at an old 3.0 pre-release.
+- 6524009: A first Original now needs nothing from `@originals/vh`: `createLocalAuthor` and `restoreLocalAuthor` make and restore an author DID on this device, `isVerified` gives the `originals verify` verdict, and `OriginalsError` and the report and author types are exported from `@originals/sdk`. The README has a tested quick start (create, edit, export, verify) and ORIGINALS.md has diagrams of the whole workflow. The landing app now uses the SDK's `createLocalAuthor`.
+- Updated dependencies [29b3f60]
+- Updated dependencies [82d9136]
+- Updated dependencies [d93e225]
+- Updated dependencies [b63e9a7]
+- Updated dependencies [6524009]
+- Updated dependencies [b56a9ef]
+- Updated dependencies [aed8657]
+- Updated dependencies [36dbe70]
+  - @originals/sdk@7.0.0
+  - @originals/vh@0.6.0
+  - @originals/host@0.4.1
+  - @originals/auth@4.0.5
+
 ## 0.5.2
 
 ### Patch Changes
