@@ -543,4 +543,15 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     expect(view.report.assetFreshness.copies.every((c) => c.status !== "behind")).toBe(true);
     expect(readEvidence((await env.b.package(env.did)).bytes).log.includes(xLine)).toBe(false);
   });
+
+  test("review: an entry blocked by a refusal is never sent to another host (D25)", async () => {
+    const r = await committedRefusal();
+    const [kept] = await r.b.refused(r.did);
+    const yLine = kept.blockedLines[0];
+    const y = { kind: "candidate", original: r.did, parent: r.x.versionId, versionId: r.yId, line: yLine, entry: parseJson(yLine), bytes: new Map() };
+    let sent = 0;
+    const other: SharedHost = { accepted: (d) => r.host.accepted(d), async submit() { sent++; return { status: "accepted", checkpoint: r.yId, head: r.yId }; } };
+    await rejects(r.b.submit(y as never, other), "unauthorized-key", "CANDIDATE_REFUSED");
+    expect(sent).toBe(0);
+  });
 });

@@ -1949,6 +1949,16 @@ export class OriginalsSDK {
     return out;
   }
 
+  /** P5.24, D25: no entry of `log` pins a parent version that a refusal withholds. */
+  private async noWithheldPins(log: string): Promise<void> {
+    for (const line of lines(log)) {
+      const parent = (JSON.parse(line) as { state?: { asset?: { parent?: { did?: unknown; versionId?: unknown } } } }).state?.asset?.parent;
+      if (typeof parent?.did === "string" && typeof parent.versionId === "string" && (await this.withheldVersions(parent.did)).has(parent.versionId)) {
+        sdkError("unauthorized-key", "PARENT_VERSION_REFUSED", `an entry pins ${parent.versionId} of ${parent.did}, which a shared host refused (P6.8, D25)`);
+      }
+    }
+  }
+
   /** A held log after settling any refusal in it (D25), or undefined when this store holds none. */
   private async settledLog(did: string): Promise<string | undefined> {
     await this.settleRefused(did);
@@ -1982,7 +1992,12 @@ export class OriginalsSDK {
       sdkError(refused.historicalAuthorityReason === undefined ? "stale-parent" : "unauthorized-key",
         "CANDIDATE_REFUSED", `${versionId} was refused by a shared host; reconcile it into a new candidate against the current head (P6.8)`);
     }
+    // D25: an entry blocked by a refusal of an entry before it is never sent, committed or reported accepted.
+    if ((await this.withheldVersions(did)).has(versionId)) {
+      sdkError("unauthorized-key", "CANDIDATE_REFUSED", `${versionId} descends from an entry a shared host refused; reconcile from the host's head (P6.8, D25)`);
+    }
   }
+
 
   /** The stored log a draft extends, its parent entry for the signer (P5.11), and whether that is after anchoring. */
   private async signingContext(draft: Draft): Promise<SigningContext> {
@@ -2575,6 +2590,12 @@ export class OriginalsSDK {
       completeness: missing.length === 0 ? "complete" : "partial",
       missing,
     };
+    // D25: refused while this was assembled (another call's answer during the reads above): never exported.
+    const withheld = await this.withheldVersions(did);
+    if (versionIds(prefix).some((id) => withheld.has(id))) {
+      sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `${view.checkpoint} is not a verified checkpoint of ${did}: a shared host refused an entry in it (P6.8, D25)`);
+    }
+    await this.noWithheldPins(prefix);
     return { bytes: writeEvidence({ manifest, log: prefix, authors, bytes, ...(parents.length > 0 ? { parents } : {}) }), manifest };
   }
 
@@ -2831,6 +2852,8 @@ export class OriginalsSDK {
     }
     if (requireResources) await this.requireHeld(contents, r);
     // P5.25: the parent logs the child verified against are kept, where this store holds none.
+    // P5.24, D25: no log in the copy, the Original's or a parent's, may pin a version a refusal withholds.
+    for (const log of [contents.log, ...(contents.parents ?? []).map((p) => p.log)]) await this.noWithheldPins(log);
     for (const parent of contents.parents ?? []) {
       if (!r.parentAuthority || r.parentAuthority.status !== "verified") break;
       if (!(await this.store.get(parent.did))) await this.store.commit(parent.did, { expectedHead: null, log: parent.log });
@@ -2873,13 +2896,8 @@ export class OriginalsSDK {
     const result = (status: ImportResult["status"]) => status;
     await this.settleRefused(did);
     const local = (await this.store.get(did))?.log;
-    // P5.24, D25: an entry pinning a parent version a refusal withholds is never stored as history.
-    for (const line of lines(contents.log)) {
-      const parent = (JSON.parse(line) as { state?: { asset?: { parent?: { did?: unknown; versionId?: unknown } } } }).state?.asset?.parent;
-      if (typeof parent?.did === "string" && typeof parent.versionId === "string" && (await this.withheldVersions(parent.did)).has(parent.versionId)) {
-        sdkError("unauthorized-key", "PARENT_VERSION_REFUSED", `the import pins ${parent.versionId} of ${parent.did}, which a shared host refused (P6.8, D25)`);
-      }
-    }
+    // P5.24, D25: checked again under the lock, so a refusal recorded meanwhile is honoured.
+    await this.noWithheldPins(contents.log);
     // D25: a copy whose only difference is entries a refusal withholds brings nothing new.
     const withheld = await this.withheldVersions(did);
     const cutAt = incoming.findIndex((id) => withheld.has(id));

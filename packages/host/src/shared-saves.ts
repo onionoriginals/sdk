@@ -739,10 +739,13 @@ export function createSharedSaves(deps: { store: OriginalsStore; now: () => numb
     if (!ok) return refuse(422, 'entry_invalid', { reasons: report.reasons, failure: report.history.failure ?? null });
     const historical = report.historicallyAuthorizedOnly.find((h) => h.versionId === s.parsed.versionId);
     if (historical) {
-      // P6.7, D25: the signer logs this refusal relied on are kept before the answer, so a later
-      // submission with older evidence of that DID cannot roll its authority state back. Each one
-      // verified from genesis and extends the log held (step 4); nothing else of the submission is kept.
-      for (const identity of keepIdentities) {
+      // P6.7, D25: the signer logs this refusal relied on are made durable before the answer, so a later
+      // submission with older evidence of that DID cannot roll its authority state back. Each verified
+      // from genesis and extends what the host held (step 4). Every log the decision used is written
+      // again, not only new ones: a log written by an earlier attempt whose sync failed is synced here.
+      // Nothing else of the submission is kept.
+      for (const identity of identities) {
+        if (typeof identity.log !== 'string') continue;
         const base = `${siteKey}/originals/${signerPath(identity.did)}`;
         store.saveBytes(owner, `${base}/did.jsonl`, encoder.encode(identity.log), 'application/jsonl');
         if (identity.witness !== undefined) store.saveBytes(owner, `${base}/did-witness.json`, encoder.encode(JSON.stringify(identity.witness)), 'application/json');
