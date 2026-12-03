@@ -178,16 +178,21 @@ function fsyncDirSync(dir: string): void {
   }
 }
 
-function atomicWriteFile(path: string, data: string | Uint8Array): void {
-  // Directories created here must survive power loss too: the entry for each new directory lives in
-  // its parent, so each parent from the first created one down is synced (a first signer log, D25).
-  const created = mkdirSync(dirname(path), { recursive: true });
-  if (created !== undefined) {
-    for (let dir = dirname(path); ; dir = dirname(dir)) {
-      fsyncDirSync(dirname(dir));
-      if (dir === created || dirname(dir) === dir) break;
-    }
+/**
+ * Create `dir` and any missing parents durably: the entry for each new directory lives in its parent,
+ * so each parent from the first created one down is synced (a first signer log, D25).
+ */
+function mkdirDurable(dir: string): void {
+  const created = mkdirSync(dir, { recursive: true });
+  if (created === undefined) return;
+  for (let d = dir; ; d = dirname(d)) {
+    fsyncDirSync(dirname(d));
+    if (d === created || dirname(d) === d) break;
   }
+}
+
+function atomicWriteFile(path: string, data: string | Uint8Array): void {
+  mkdirDurable(dirname(path));
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
     const fd = openSync(tmp, 'w');
@@ -222,7 +227,7 @@ function atomicWriteFile(path: string, data: string | Uint8Array): void {
  * write, the link, or neither succeeded.
  */
 function atomicCreateExclusive(path: string, data: string): void {
-  mkdirSync(dirname(path), { recursive: true });
+  mkdirDurable(dirname(path));
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
     const fd = openSync(tmp, 'w');
