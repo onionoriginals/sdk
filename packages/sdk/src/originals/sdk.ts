@@ -377,6 +377,8 @@ export interface RefusedCandidate {
    * refusal, not refused by the host themselves (P6.8, D25). Empty unless the entry was committed.
    */
   readonly blocked: string[];
+  /** The exact signed lines of the `blocked` entries, in log order, for local recovery (D25). */
+  readonly blockedLines: string[];
 }
 
 export type SubmitResult =
@@ -2444,7 +2446,7 @@ export class OriginalsSDK {
     const summary = summarize(unsigned, previous);
     const draft: Draft = { kind: "draft", signed: false, original: did, parent: record.parent, entry: unsigned, summary, display: describeEntry(summary), bytes };
     const blocked = (record.descendants ?? []).map((line) => (JSON.parse(line) as { versionId: string }).versionId);
-    return { label: "refused", original: did, parent: record.parent, versionId: entry.versionId, entry, line: record.entry, draft, hostHead: record.hostHead, blocked,
+    return { label: "refused", original: did, parent: record.parent, versionId: entry.versionId, entry, line: record.entry, draft, hostHead: record.hostHead, blocked, blockedLines: [...(record.descendants ?? [])],
       ...(record.historicalAuthorityReason === undefined ? {} : { historicalAuthorityReason: record.historicalAuthorityReason }),
       ...(record.reconciledAs ? { reconciledAs: record.reconciledAs } : {}) };
   }

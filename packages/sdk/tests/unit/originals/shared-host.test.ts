@@ -409,6 +409,9 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     // The refused entry's held resource bytes stay retrievable (D25).
     for (const [digest, bytes] of again.draft.bytes) expect(await reopened.resourceBytes(digest)).toEqual(bytes);
     expect(again.draft.bytes.size).toBeGreaterThan(0);
+    // The descendant too: its exact signed line, naming the refused entry as its blocker (T6-032).
+    expect(again.blocked).toEqual([r.yId]);
+    expect(JSON.parse(again.blockedLines[0]).versionId).toBe(r.yId);
     expect((await reopened.get(r.did)).checkpoint).toBe(r.parent);
     // As if the process stopped after recording the refusal, before the main line moved.
     const [record] = await r.storeB.getRefused(r.did);
