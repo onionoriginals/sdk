@@ -7,6 +7,7 @@
  *   originals-og keygen --out <key file>
  *   originals-og anchor <author|prepare|fund|broadcast|verify|run> --state <dir> --key <key file> --network <mainnet|signet|testnet|regtest> [options]   (testnet is testnet4)
  *   originals-og alias <inspect|unsigned|verify> --bundle <bundle.zip> [options]
+ *   originals-og buyer --original <did:og> --sat <did:btco> --expected-outpoint <txid:vout> [--read-sats <comma list>] [--signer-logs <comma-separated paths>] [--json]
  *
  * Alias (a did:webvh alias for an existing did:og, from logs signed elsewhere; P3.6, P14.29). Takes no key,
  * signs nothing, writes nothing and reads no network; a verified check is not a hosted alias:
@@ -29,12 +30,14 @@
  *                                 history meets the transfer check's depth, P7.22; the sat transfer is not checked)
  *   --yes                         do not ask before signing (never used for mainnet by default)
  */
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
-import type { BitcoinNetwork, BodyMode } from "@originals/vh/og";
+import { parseBtco, presentationWarnings, type BitcoinNetwork, type BodyMode } from "@originals/vh/og";
 import { CoreRpcBackend, EsploraBackend, MEMPOOL_SPACE, ORD_EXPLORER, OrdExplorer, type ChainBackend } from "./chain.js";
 import { generateKeyFile } from "./keys.js";
 import { stepAuthor, stepBroadcast, stepFund, stepPrepare, stepVerify, type Ctx } from "./anchor.js";
+import { checkBuyer, type BuyerCheck } from "./buyer.js";
 import { aliasSigningRequest, bundleEvidence, checkBundleAlias, describeAliasCheck, inspectBundle } from "./alias.js";
 
 function args(argv: string[]): { positional: string[]; flags: Map<string, string | true> } {
@@ -86,8 +89,9 @@ export async function main(argv: string[]): Promise<number> {
     return 0;
   }
   if (command === "alias") return aliasCommand(step, flags);
+  if (command === "buyer") return buyerCommand(flags);
   if (command !== "anchor" || !step) {
-    console.error("usage: originals-og keygen --out <file> | originals-og anchor <author|prepare|fund|broadcast|verify|run> --state <dir> --key <file> --network <network> ... | originals-og alias <inspect|unsigned|verify> --bundle <zip> ...");
+    console.error("usage: originals-og keygen --out <file> | originals-og buyer --original <did:og> --sat <did:btco> --expected-outpoint <txid:vout> ... | originals-og anchor <author|prepare|fund|broadcast|verify|run> --state <dir> --key <file> --network <network> ... | originals-og alias <inspect|unsigned|verify> --bundle <zip> ...");
     return 2;
   }
   const network = need(flags, "network") as BitcoinNetwork;
@@ -105,6 +109,9 @@ export async function main(argv: string[]): Promise<number> {
         if (yes && network !== "mainnet") return true;
         return answers.confirm(q);
       },
+      // D24: never answered by --yes or by anything typed before the warning was shown. A terminal holds
+      // an unfinished line until Enter, so only a code printed with the warning can confirm it.
+      confirmRouteWarning: (q) => answers.confirm(q, { fresh: true, expect: randomBytes(3).toString("hex") }),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     },
     pollMs: Number(flags.get("poll-ms") ?? 15_000),
@@ -134,6 +141,54 @@ export async function main(argv: string[]): Promise<number> {
   } finally {
     answers.close();
   }
+}
+
+/** Read-only buyer path. Exit zero requires both the history policy and exact purchase output. */
+export async function buyerCommand(
+  flags: Map<string, string | true>,
+  out: (line: string) => void = (l) => console.log(l),
+  openBackends: typeof backendsFrom = backendsFrom,
+): Promise<number> {
+  const sat = need(flags, "sat");
+  const parsed = parseBtco(sat);
+  if (!parsed) throw new Error("--sat must be a canonical did:btco");
+  const list = (name: string): string[] => flags.has(name) ? need(flags, name).split(",") : [];
+  const result = await checkBuyer({
+    original: need(flags, "original"),
+    sat,
+    expectedOutpoint: need(flags, "expected-outpoint"),
+    extraSats: list("read-sats"),
+    signerHistories: list("signer-logs").map((path, index) => ({
+      kind: "signer-history", source: `supplied-signer:${index + 1}`, bytes: new Uint8Array(readFileSync(path)),
+    })),
+    ...openBackends(flags, parsed.network),
+  });
+  out(flags.get("json") === true ? JSON.stringify(result, null, 2) : describeBuyerCheck(result));
+  return result.publicationHistory.status === "passes" && result.purchaseOutput.result === "matches" ? 0 : 1;
+}
+
+export function describeBuyerCheck(result: BuyerCheck): string {
+  const history = result.publicationHistory;
+  const output = result.purchaseOutput;
+  const lifecycle = result.report && "lifecycle" in result.report.axes && result.report.axes.lifecycle === "deactivated"
+    ? "\nThe Original is deactivated." : "";
+  const bitcoin = result.report?.bitcoin;
+  const warnings = [
+    ...result.signerWarnings.map((did) => `Warning: signer ${did} shares the holder output.`),
+    ...(result.report ? presentationWarnings(result.report).map((w) => w.message) : []),
+    ...(bitcoin?.unverifiable ?? []).map((u) => `Unverifiable publication: ${u.inscription}.`),
+    ...(bitcoin?.waiting ?? []).map((w) => `Waiting publication: ${w.inscription}.`),
+  ];
+  return [
+    `Publication history: ${history.status}${history.status === "unavailable" ? ` (${history.reason})` : ""}.${lifecycle}`,
+    `Expected purchase output: ${output.result}${"reason" in output ? ` (${output.reason})` : ""}.`,
+    ...(bitcoin ? [
+      `Observed holder output: ${bitcoin.holder.outpoint ?? "not observed"}; holder uniqueness: ${JSON.stringify(bitcoin.holder.uniqueness)}.`,
+    ] : []),
+    ...(history.status === "passes" || history.status === "fails" ? [] : ["No purchase report was produced when classification was unavailable."]),
+    "These checks do not establish settlement of the transfer transaction or completeness beyond the supplied reads.",
+    ...warnings,
+  ].filter(Boolean).join("\n");
 }
 
 /** `originals-og alias …`: read-only, key-free checks of a did:webvh alias for an existing did:og (alias.ts). */
@@ -166,14 +221,30 @@ export async function aliasCommand(step: string | undefined, flags: Map<string, 
  * waiting (for the funding output, say) are kept for the next question, and the end of input is a
  * "no", never an error. On mainnet every answer has to be typed at a terminal after its question is
  * shown: piped input and lines typed ahead are refused, so nothing confirms a mainnet broadcast but a
- * person reading the question.
+ * person reading the question. A question asked with `{fresh: true}` (a routing warning, P5.13) gets
+ * the same treatment on every network. With `expect`, only that exact text answers it: a code printed
+ * with the question cannot have been typed before it, even at a terminal that holds an unfinished line.
  */
 export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }, output: NodeJS.WritableStream, options: { mainnet: boolean }) {
   const rl = createInterface({ input, terminal: false });
   const queued: string[] = [];
   let waiting: ((line: string | null) => void) | undefined;
   let ended = false;
+  // Whether input holds a partial line (text after the last line feed). Readline keeps it and emits it
+  // later as a line, so a question that must not take earlier input also discards that line (D24).
+  let partial = false;
+  let skipPartial = false;
+  input.on("data", (chunk: Buffer | string) => {
+    const text = String(chunk);
+    const nl = Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r"));
+    partial = nl === -1 ? partial || text.length > 0 : nl < text.length - 1;
+  });
   rl.on("line", (line) => {
+    if (skipPartial) {
+      skipPartial = false;
+      partial = false;
+      return;
+    }
     if (waiting) {
       const w = waiting;
       waiting = undefined;
@@ -186,16 +257,21 @@ export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }
     waiting = undefined;
   });
   return {
-    async confirm(question: string): Promise<boolean> {
+    async confirm(question: string, ask: { fresh?: boolean; expect?: string } = {}): Promise<boolean> {
       if (options.mainnet && !input.isTTY) {
         output.write(`${question}\nOn mainnet the answer has to be typed at a terminal; standard input is not one, so this is a no.\n`);
         return false;
       }
-      if (options.mainnet) queued.length = 0; // typed ahead of the question: not an answer to it
-      output.write(`${question} Type "yes" to continue: `);
+      if (options.mainnet || ask.fresh) {
+        // Typed ahead of the question, whole lines or a partial one: not an answer to it.
+        queued.length = 0;
+        skipPartial = partial;
+      }
+      const expected = ask.expect ?? "yes";
+      output.write(`${question} Type "${expected}" to continue: `);
       const line = queued.length > 0 ? queued.shift()! : ended ? null : await new Promise<string | null>((r) => { waiting = r; });
       if (line === null) output.write("\n(no answer: input ended)\n");
-      return line?.trim() === "yes";
+      return line?.trim() === expected;
     },
     close: () => rl.close(),
   };

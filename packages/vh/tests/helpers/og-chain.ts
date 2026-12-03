@@ -72,7 +72,9 @@ export class Chain {
   }
 
   read(sat: string, index = 'ord-a', complete = true): SatRead {
-    return { sat, index, complete, inscriptions: [...(this.sats.get(sat) ?? [])], holder: this.holders.get(sat) ?? null };
+    const address = this.holders.get(sat);
+    const output = (BigInt(sat.split(':').at(-1)!) + 1n).toString(16).padStart(64, '0');
+    return { sat, index, complete, inscriptions: [...(this.sats.get(sat) ?? [])], holder: address ? { address, outpoint: `${output}:0` } : null };
   }
 
   /**
