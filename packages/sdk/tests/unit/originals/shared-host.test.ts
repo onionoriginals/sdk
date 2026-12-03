@@ -554,4 +554,16 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     await rejects(r.b.submit(y as never, other), "unauthorized-key", "CANDIDATE_REFUSED");
     expect(sent).toBe(0);
   });
+
+  test("review: a refusal of one signed copy of a version withholds any other copy of it (D25)", async () => {
+    const env = await twoDevices();
+    const x = await env.b.edit(env.did, { parent: env.parent, name: "Harbor, X", author: env.author, signer: env.signer });
+    const xLine = (await env.b.committedLog(env.did)).trimEnd().split("\n").at(-1)!;
+    // Another valid copy of the same version (a non-deterministic signature): same versionId, other bytes.
+    const other = xLine.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    expect(other).not.toBe(xLine);
+    await env.storeB.putRefused(env.did, { label: "refused", parent: env.parent!, entry: other, hostHead: env.parent!, historicalAuthorityReason: "key-removed-since" });
+    expect((await env.b.get(env.did)).checkpoint).toBe(env.parent);
+    expect((await env.b.committedLog(env.did)).includes(x.original.checkpoint)).toBe(false);
+  });
 });
