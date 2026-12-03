@@ -1521,7 +1521,8 @@ export class OriginalsSDK {
    * inscribes these exact lines (P9.17); read state through `get`.
    */
   async committedLog(did: string): Promise<string> {
-    return this.stored(did);
+    // Under the lock: never a log a refusal is part-way through rewinding (D25).
+    return this.exclusive(did, () => this.stored(did));
   }
 
   /**
@@ -1968,6 +1969,11 @@ export class OriginalsSDK {
     if ((await this.withheldVersions(did)).has(versionId)) {
       sdkError("unauthorized-key", "PARENT_VERSION_REFUSED", `an entry pins ${versionId} of ${did}, which a shared host refused or blocked (P6.8, D25)`);
     }
+    // Settled first: a refusal whose rewind did not finish is completed, so its descendants are withheld.
+    await this.settleRefused(did);
+    if ((await this.withheldVersions(did)).has(versionId)) {
+      sdkError("unauthorized-key", "PARENT_VERSION_REFUSED", `an entry pins ${versionId} of ${did}, which a shared host refused or blocked (P6.8, D25)`);
+    }
     const held = (await this.store.get(did))?.log;
     if (!held) return;
     const all = lines(held);
@@ -1978,6 +1984,17 @@ export class OriginalsSDK {
     }
   }
 
+
+  /** D25: under the lock, no exported entry is refused or blocked, and none pins such a version. */
+  private notWithheldExport(did: string, entries: LogEntry[]): Promise<void> {
+    return this.exclusive(did, async () => {
+      const withheld = await this.withheldVersions(did);
+      if (entries.some((e) => withheld.has(e.versionId))) {
+        sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `a shared host refused an entry of ${did} in this checkpoint (P6.8, D25)`);
+      }
+      await this.noWithheldPins(serializeLog(entries));
+    });
+  }
 
   /** D25: no bundled parent log holds a refused entry or pins a refused version. */
   private async noWithheldParents(parents: ReadonlyArray<{ did: string; log: string }>): Promise<void> {
@@ -2288,9 +2305,12 @@ export class OriginalsSDK {
   private async finishCommit(candidate: SignedCandidate, log: string): Promise<CommitResult> {
     const signed = this.signedReports.get(candidate);
     const report = signed?.log === log ? signed.report : await this.verify(log);
-    // Refused while this was verified: the refusal stands and the result is never reported (D25).
-    await this.notRefused(candidate.original, candidate.versionId);
     await this.retain(report);
+    // Refused or blocked while this was verified: the refusal stands and the result is never reported (D25).
+    await this.exclusive(candidate.original, async () => {
+      await this.notRefused(candidate.original, candidate.versionId);
+      await this.notPinnedToWithheld(candidate);
+    });
     return { status: "committed", original: this.view(candidate.original, report), ...(candidate.preview ? { preview: candidate.preview } : {}) };
   }
 
@@ -2456,8 +2476,11 @@ export class OriginalsSDK {
     const status = answer.status, hostHead = answer.head;
     return async () => {
       const original = log === undefined ? await this.get(did) : (await this.finishCommit(candidate, log)).original;
-      // Refused by another host while this was verified: the refusal stands (D25).
-      await this.notRefused(did, candidate.versionId);
+      // Refused or blocked by another host's answer while this was verified: the refusal stands (D25).
+      await this.exclusive(did, async () => {
+        await this.notRefused(did, candidate.versionId);
+        await this.notRefused(did, original.checkpoint);
+      });
       return { status, checkpoint: candidate.versionId, hostHead, behind: hostHead !== candidate.versionId, original };
     };
   }
@@ -2471,6 +2494,8 @@ export class OriginalsSDK {
     const record = await this.store.getPending(did);
     if (!record) return undefined;
     if ((await this.store.getRefused(did)).some((r) => r.entry === record.entry)) return undefined;
+    // D25: an entry on a refused or blocked parent is blocked by that refusal, never offered for retry.
+    if (record.parent !== null && (await this.withheldVersions(did)).has(record.parent)) return undefined;
     const entry = parseJson(record.entry) as unknown as LogEntry;
     const { proof: _proof, ...unsigned } = entry;
     const parentLine = lines((await this.store.get(did))?.log ?? "").find((line) => (JSON.parse(line) as { versionId?: unknown }).versionId === record.parent);
@@ -2943,8 +2968,10 @@ export class OriginalsSDK {
     const result = (status: ImportResult["status"]) => status;
     await this.settleRefused(did);
     const local = (await this.store.get(did))?.log;
-    // P5.24, D25: checked again under the lock, so a refusal recorded meanwhile is honoured.
+    // P5.24, D25: checked again under the lock, so a refusal recorded meanwhile is honoured, over the
+    // Original's log and every bundled parent log the verification relied on, held here or not.
     await this.noWithheldPins(contents.log);
+    await this.noWithheldParents((contents as { parents?: Array<{ did: string; log: string }> }).parents ?? []);
     // D25: a copy whose only difference is entries a refusal withholds brings nothing new.
     const withheld = await this.withheldVersions(did);
     const cutAt = incoming.findIndex((id) => withheld.has(id));
@@ -3081,6 +3108,7 @@ export class OriginalsSDK {
   async carriedDisclosure(did: string, options?: CarryOptions): Promise<CarriedDisclosure> {
     options = optionsObject(options, ["checkpoint", "bitcoin"], "carry options");
     const { entries } = await this.carriedCheckpoint(did, options);
+    await this.notWithheldExport(did, entries);
     return carriedDisclosure(entries);
   }
 
@@ -3098,13 +3126,7 @@ export class OriginalsSDK {
     const { entries, version } = await this.carriedCheckpoint(did, options);
     const bytes = await writeCarriedFile(version, entries, { disclosed: options.disclosed });
     // D25: refused while this was written (another call's answer meanwhile): never exported.
-    await this.exclusive(did, async () => {
-      const withheld = await this.withheldVersions(did);
-      if (entries.some((e) => withheld.has(e.versionId))) {
-        sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `a shared host refused an entry of ${did} in this checkpoint (P6.8, D25)`);
-      }
-      await this.noWithheldPins(serializeLog(entries));
-    });
+    await this.notWithheldExport(did, entries);
     const disclosure = carriedDisclosure(entries);
     return { kind: "carried-file", bytes, original: disclosure.original, checkpoint: disclosure.checkpoint, mediaType: disclosure.mediaType, carrier: disclosure.carrier, disclosure };
   }
