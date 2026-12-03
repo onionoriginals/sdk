@@ -49,6 +49,6 @@ console.log(`OK: ${did}\n    served at ${url} (HTTP 200, ${r.headers.get("conten
 if (author) {
   if (author.did !== did) stop(`the served DID is ${did}, but ${state} signs as ${author.did}`);
   if (author.versionId !== expectedVersion) stop(`${state} signs at version ${author.versionId}, not the expected ${expectedVersion}`);
-  if (author.log !== text) stop(`the served log is not byte-for-byte the one in ${state}/did.jsonl`);
+  if (author.log !== text) stop(`the served log is not byte-for-byte the author log adopted into ${state}/anchor-state.json`);
   console.log(`OK: it is exactly the author log in ${state}, which the CLI signs with`);
 }

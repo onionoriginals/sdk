@@ -78,7 +78,7 @@ function positiveNumber(v: string | true | undefined, name: string): number {
 export function backendsFrom(flags: Map<string, string | true>, network: BitcoinNetwork): { chain: ChainBackend; ord: OrdExplorer } {
   const rpc = flags.get("rpc-url");
   let chain: ChainBackend;
-  if (typeof rpc === "string") chain = new CoreRpcBackend(rpc, need(flags, "rpc-auth"), Number(flags.get("fee-rate") ?? 2));
+  if (typeof rpc === "string") chain = new CoreRpcBackend(rpc, need(flags, "rpc-auth"), flags.has("fee-rate") ? positiveNumber(flags.get("fee-rate"), "--fee-rate") : 2);
   else {
     const esplora = flags.get("esplora");
     const base = typeof esplora === "string" ? esplora : network === "regtest" ? undefined : MEMPOOL_SPACE[network];
@@ -129,10 +129,12 @@ export async function main(argv: string[]): Promise<number> {
     pollMs: Number(flags.get("poll-ms") ?? 15_000),
     ...(flags.has("max-fee-rate") ? { maxFeeRate: positiveNumber(flags.get("max-fee-rate"), "--max-fee-rate") } : {}),
   };
+  // --fee-rate with no value (or not a positive number) is an error, never Number(true) === 1.
+  const feeRateFlag = () => (flags.has("fee-rate") ? positiveNumber(flags.get("fee-rate"), "--fee-rate") : undefined);
   const prepare = () => stepPrepare(ctx, {
     file: need(flags, "file"), mediaType: need(flags, "media-type"), name: flags.get("title") as string | undefined,
     body: flags.get("body") as BodyMode | undefined, previewFile: flags.get("preview") as string | undefined,
-    holder: need(flags, "holder"), feeRate: flags.has("fee-rate") ? Number(flags.get("fee-rate")) : undefined,
+    holder: need(flags, "holder"), feeRate: feeRateFlag(),
     postage: flags.has("postage") ? BigInt(flags.get("postage") as string) : undefined,
   });
   const verifyOpts = () => ({ out: flags.get("out") as string | undefined, minConfirmations: flags.has("min-confirmations") ? Number(flags.get("min-confirmations")) : undefined });
@@ -145,7 +147,7 @@ export async function main(argv: string[]): Promise<number> {
     else if (step === "prepare") await prepare();
     else if (step === "fund") await stepFund(ctx, { yes: yes && network !== "mainnet" });
     else if (step === "broadcast") await stepBroadcast(ctx);
-    else if (step === "sweep") await stepSweep(ctx, { to: need(flags, "to"), feeRate: flags.has("fee-rate") ? Number(flags.get("fee-rate")) : undefined, send: flags.get("send") === true });
+    else if (step === "sweep") await stepSweep(ctx, { to: need(flags, "to"), feeRate: feeRateFlag(), send: flags.get("send") === true });
     else if (step === "verify") return (await stepVerify(ctx, verifyOpts())).passed ? 0 : 1;
     else if (step === "run") {
       await author();

@@ -2,11 +2,21 @@
 // Run: bun packages/sdk/scripts/ord-quicknode-proxy.ts  (listens on 127.0.0.1 only; PORT to change the port).
 // ordinals.com sits behind a Cloudflare challenge for scripts; QuickNode serves the same ord JSON.
 // The endpoint URL (it contains the token) is read from a 0600 file and never printed.
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 
 // The endpoint URL contains its token: read it from a file (mode 0600), never an argument or a log line.
+// The file holds one line: the full HTTPS endpoint URL, token included, of a QuickNode Bitcoin mainnet
+// endpoint with the Ordinals & Runes add-on enabled.
 const endpointFile = process.env.QUICKNODE_ENDPOINT_FILE ?? `${process.env.HOME}/originals-keys/quicknode-endpoint`;
+if ((statSync(endpointFile).mode & 0o077) !== 0) {
+  console.error(`${endpointFile} is readable by others; run: chmod 600 ${endpointFile}`);
+  process.exit(2);
+}
 const endpoint = readFileSync(endpointFile, "utf8").trim();
+if (!/^https:\/\/\S+$/.test(endpoint)) {
+  console.error(`${endpointFile} must hold one line: the full https:// endpoint URL`);
+  process.exit(2);
+}
 let id = 0;
 async function rpc(method: string, params: unknown[]): Promise<unknown> {
   let r: Response;

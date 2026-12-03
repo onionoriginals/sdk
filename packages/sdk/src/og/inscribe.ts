@@ -152,6 +152,8 @@ export function sweepTx(opts: { secret: Uint8Array; network: BitcoinNetwork; inp
   const pub = schnorr.getPublicKey(opts.secret);
   const own = btc.p2tr(pub, undefined, net);
   const to = checkAddress(opts.to, opts.network);
+  // On mainnet the swept output may carry an inscribed sat (a taken sat): only a taproot ordinals address.
+  if (opts.network === "mainnet" && !/^bc1p/.test(opts.to)) throw new Error(`the destination ${opts.to} is not a taproot (bc1p…) address; on mainnet a sweep goes only to an ordinals wallet's taproot address`);
   if (bytesToHex(to) === bytesToHex(own.script)) throw new Error("the destination is the funding address itself");
   if (!opts.inputs.length) throw new Error("nothing to sweep: the funding address holds no outputs");
   const total = opts.inputs.reduce((a, u) => a + u.amount, 0n);

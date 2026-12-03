@@ -146,19 +146,51 @@ In an interactive zsh, the `#` comments below are errors unless you `setopt inte
 from a real terminal (a TTY). They refuse piped input and anything typed or pasted before the question
 appears, so a pasted block that runs past them answers nothing.
 
-**Terminal A: the ord proxy** (ordinals.com answers scripts with a Cloudflare 403). Reads
-`~/originals-keys/quicknode-endpoint` (mode 0600) and listens on 127.0.0.1:8787 only. Leave it running.
+**Versions and the commit.**
+- **The commit:** run the exact commit Brian's run sheet pins, the head of #1103 when it was reviewed
+  (or its merge commit, if it has merged by then), and nothing else. Step 0 checks it out detached and
+  confirms it.
+- **bun 1.2.22:** the repository's `packageManager`, and what the local runs and the unit-test CI used.
+  The regtest CI job uses bun 1.3.5.
+- **node ≥ 20.10:** `engines`; CI tests 20.10.0. The CLI runs under `node`.
+- **macOS:** the backup steps use `hdiutil`, and `stat -f` is macOS syntax.
+- **No local bitcoind or ord is needed on mainnet.** The chain comes from mempool.space, and ord comes
+  from QuickNode through the proxy. (Testnet4 needed a local ord, with `-txindex` on its bitcoind.)
+
+**Keep the machine awake.** `verify` waits about an hour, and `fund` waits for a confirmation. Both
+terminals prefix their long-running commands with `caffeinate -i`, which keeps macOS from sleeping while
+that command runs. Keep the lid open and the machine on power.
+
+**The QuickNode endpoint file**, `~/originals-keys/quicknode-endpoint`:
+- one line: the endpoint's full `https://…` URL, token included;
+- the endpoint is Bitcoin **mainnet**, with the **Ordinals & Runes** add-on enabled (the proxy calls its
+  `ord_*` methods);
+- mode **600**.
+
+The proxy refuses to start if the file is readable by others or isn't a single `https://` URL. It never
+prints the URL. Whoever provides it: write it with
+`(umask 077; cat > ~/originals-keys/quicknode-endpoint)`, paste, then Ctrl-D. Never put it in a chat
+or a repository.
+
+**Terminal A: the ord proxy** (ordinals.com answers scripts with a Cloudflare 403). It listens on
+127.0.0.1:8787 only. Leave it running.
 
 ```bash
 cd <the sdk repository>
-bun packages/sdk/scripts/ord-quicknode-proxy.ts
+git fetch origin && git checkout --detach <pinned commit>  # the same commit as Terminal B
+caffeinate -i bun packages/sdk/scripts/ord-quicknode-proxy.ts
 ```
 
 **Terminal B: everything else.**
 
 ```bash
-# 0. Setup (read-only). Exact dependencies from the lockfile, then build.
+# 0. Setup (read-only). The pinned commit, the tool versions, exact dependencies, then build.
 cd <the sdk repository>
+PIN=<pinned commit, the full 40-character sha from the run sheet>
+git fetch origin && git checkout --detach "$PIN"
+test "$(git rev-parse HEAD)" = "$PIN" && test -z "$(git status --porcelain)" && echo "OK: at $PIN, clean" || echo "STOP: not at the pinned commit, or local changes"
+bun --version                                                  # 1.2.22
+node --version                                                 # v20.10 or later
 bun install --frozen-lockfile && bun run build
 
 OG=(node packages/sdk/dist/og/cli.js anchor)
@@ -212,6 +244,7 @@ hdiutil create -encryption AES-256 -fs APFS -srcfolder "$STATE" -volname print-1
 
 The backup was tested on 3 Dec 2026 on a dummy directory. It mounts with the password, gives back a
 byte-identical, 0600 file, and refuses a wrong password. Redo 3b if you re-run `prepare`.
+To restore it, see "Restore `$STATE` from a backup" under Recovery.
 
 **4. Fund (money moves, from Brian's wallet).** Send **one output of exactly the amount `prepare`
 printed** to the printed `bc1p…` funding address. Not more (the surplus goes to the holder) and not less
@@ -225,7 +258,14 @@ node packages/sdk/scripts/check-author-log.mjs --did "$DID" --version "$VERSION"
 #    carries an Original). Reads the live rate (stops above 10, signing nothing), checks the local copy,
 #    then prints a summary ending "… sends the sat to <holder>" and ASKS. Compare that <holder> with the
 #    wallet screen again, then type yes. It signs the anchoring entry. Nothing is sent.
-"${OG[@]}" fund "${C[@]}"
+caffeinate -i "${OG[@]}" fund "${C[@]}"
+```
+
+```bash
+# 5b. A second encrypted backup, after fund and before broadcast. $STATE now also holds the funding
+#     outpoint, the sat and the signed anchoring entry. Same password rules as 3b.
+hdiutil create -encryption AES-256 -fs APFS -srcfolder "$STATE" -volname print-1-state \
+  "$HOME/print-1-state-funded-$(date +%Y%m%d%H%M).dmg"
 ```
 
 ```bash
@@ -239,7 +279,7 @@ node packages/sdk/scripts/check-author-log.mjs --did "$DID" --version "$VERSION"
 ```bash
 # 7. Verify (read-only). Waits for the reveal to be 6 deep (about 1 hour), resolves the author log,
 #    writes the report.
-"${OG[@]}" verify "${C[@]}" --out "$STATE/last-run.json"
+caffeinate -i "${OG[@]}" verify "${C[@]}" --out "$STATE/last-run.json"
 ```
 
 `verify` prints `PASS` and exits 0 only if outcome is `verified`, bitcoin is `anchored`, state is
@@ -288,6 +328,19 @@ with `broadcast`.
   swept, and that sat stays the first sat of the output it lands in.
 - **Refused after a commit was sent.**
 
+**Guard, before any sweep:** on mempool.space, the funding address must have **no outgoing
+transaction**. If something already spent from it (a commit that was broadcast, or an earlier sweep),
+do not sweep: finish with `broadcast`, or ask. Tested on 3 Dec 2026 against testnet4: it printed STOP for
+the spent testnet4 funding address and OK for an unspent one.
+
+```bash
+FUNDING=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).reveal.fundingAddress)' "$STATE/anchor-state.json")
+curl -s "https://mempool.space/api/address/$FUNDING" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const a=JSON.parse(s);const out=a.chain_stats.spent_txo_count+a.mempool_stats.spent_txo_count;console.log(out===0?"OK: no outgoing transaction":"STOP: "+out+" output(s) already spent from "+a.address+": do not sweep")})'
+```
+
+Also open `https://mempool.space/address/<funding address>` in a browser: every transaction listed must
+be incoming.
+
 ```bash
 TO=<a bc1p… receive address of Brian's ordinals wallet>   # check it on the wallet's screen
 "${OG[@]}" sweep "${C[@]}" --to "$TO"                      # preview: inputs, amount, fee, txid; sends nothing
@@ -295,9 +348,12 @@ TO=<a bc1p… receive address of Brian's ordinals wallet>   # check it on the wa
 ```
 
 - Sweep to an **ordinals** (taproot) wallet address. In the wrong-sat case the output carries an
-  inscribed sat, and an ordinary wallet could spend it as fee.
-- The sweep pays the live rate, capped by `--max-fee-rate 10` like every step. `--fee-rate N` sets
-  another rate.
+  inscribed sat, and an ordinary wallet could spend it as fee. On mainnet the CLI refuses any
+  destination that is not `bc1p…`.
+- The sweep pays the live rate. **`--max-fee-rate 10` (in `$C`) still caps it**: above 10 sat/vB it
+  stops, sending nothing. `--fee-rate N` sets another rate, and it is capped by 10 too. A sweep above
+  10 sat/vB means removing the cap deliberately: ask first.
+- After a sweep, `$STATE` is finished: `prepare`, `fund`, `broadcast` and a second `sweep` all refuse it.
 - Then start again with a new `$STATE` (e.g. `print-2`): steps 2 onward.
 - A short payment can also be topped up instead: send one more output of the **full** amount, since `fund`
   takes the first single output large enough. The short one stays and is swept afterwards.
@@ -333,3 +389,35 @@ TO=<a bc1p… receive address of Brian's ordinals wallet>   # check it on the wa
 - Where the key file that created brian-richter lives (`$AUTHOR_KEYS`), and which machine runs the CLI.
 - Who provides the QuickNode endpoint file for the ord proxy.
 - (Decided 3 December 2026: the live fee rate with a hard stop above 10 sat/vB; the author is Brian's own DID.)
+
+### Restore `$STATE` from a backup
+
+Use this when `$STATE` is lost or damaged after funding. Restore into a **new, empty** path and never
+over an existing `$STATE`. Use the newest backup: 5b if it exists, else 3b. Tested on 3 Dec 2026 on a
+dummy directory: the restored directory was byte-identical to the original, and `anchor-state.json`
+kept mode 600.
+
+```bash
+BACKUP="<path to print-1-state-….dmg>"
+STATE="$HOME/originals-anchor/print-1-restored"               # must not exist yet
+test ! -e "$STATE" || echo "STOP: $STATE exists; pick a new path"
+mkdir -p "$(dirname "$STATE")"
+MNT=$(mktemp -d /tmp/print-restore.XXXXXX)
+hdiutil attach -readonly -nobrowse -mountpoint "$MNT" "$BACKUP"   # prompts for the backup's password
+ditto "$MNT" "$STATE" && chmod 700 "$STATE"
+hdiutil detach "$MNT" && rmdir "$MNT"
+stat -f %Lp "$STATE/anchor-state.json"                        # must print 600
+C=(--state "$STATE" --key "$AUTHOR_KEYS" --network mainnet --ord http://127.0.0.1:8787 --max-fee-rate 10)
+```
+
+Then, by what the restored state holds:
+- **Broadcast never ran**:
+  - from 3b (taken before fund), run step 5 `fund`. It finds the funding output and signs the
+    anchoring entry;
+  - from 5b (after fund), run step 6 `broadcast`.
+- **Broadcast already ran from the lost `$STATE`** (the guard says STOP): **stop and ask; don't run
+  `fund`, `broadcast` or `sweep`.** The restored state's signed transactions were never compared
+  against the ones on the network. From 3b, `fund` would sign a new anchoring entry, and so a different
+  commit. Neither case has been tested.
+- **Recovery cases:** run the guard, then `sweep`.
+

@@ -230,6 +230,7 @@ const PLACEHOLDER_SAT = 2_099_999_997_689_999n;
 export async function stepPrepare(ctx: Ctx, opts: { file: string; name?: string; mediaType: string; body?: BodyMode; previewFile?: string; holder: string; feeRate?: number; postage?: bigint }): Promise<AnchorState> {
   const s = loadState(ctx.stateDir, ctx.network);
   if (!s.author?.resolved) throw new Error("the author DID must resolve first (author step)");
+  if (s.swept) throw new Error(`this state's funding was swept (${s.swept.txid}); start a new state directory`);
   if (s.funding) throw new Error("this state is already funded; use a new state directory for another Original");
   checkAddress(opts.holder, ctx.network);
   // Ordinals wallets receive on taproot; on mainnet any other kind of holder address is refused (bc1q, 1…, 3…
@@ -365,6 +366,7 @@ export async function stepSweep(ctx: Ctx, opts: { to: string; feeRate?: number; 
 
 export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
   const s = loadState(ctx.stateDir, ctx.network);
+  if (s.swept) throw new Error(`this state's funding was swept (${s.swept.txid}); nothing to broadcast. Start a new state directory`);
   if (!s.anchoringEntry || !s.funding || !s.original || !s.reveal) throw new Error("run fund first");
   const original = s.original;
   const entries = [original.genesis, s.anchoringEntry];

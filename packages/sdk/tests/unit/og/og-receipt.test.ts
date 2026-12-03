@@ -11,10 +11,10 @@ import { parseTransaction } from '@originals/vh/og';
 import { generateKeyFile } from '../../../src/og/keys.js';
 import { createAuthorDid } from '../../../src/og/author-did.js';
 import { anchoringPublication, createAnchoringEntry, createGenesis, type AuthorRef } from '../../../src/og/original.js';
-import { fundingAddress, hex, scureNetwork, signChain } from '../../../src/og/inscribe.js';
-import { FeeRateTooHighError, authorWarnings, loadState, saveState, stepBroadcast, stepFund, stepPrepare, stepVerify, type AnchorState, type Ctx } from '../../../src/og/anchor.js';
+import { fundingAddress, hex, scureNetwork, signChain, sweepTx } from '../../../src/og/inscribe.js';
+import { FeeRateTooHighError, authorWarnings, loadState, saveState, stepBroadcast, stepFund, stepPrepare, stepSweep, stepVerify, type AnchorState, type Ctx } from '../../../src/og/anchor.js';
 import { knownSignerSatSharesHolderOutput, matchExpectedPurchaseOutput, readSatEvidence } from '../../../src/og/evidence.js';
-import { buyerCommand, describeBuyerCheck } from '../../../src/og/cli.js';
+import { buyerCommand, describeBuyerCheck, main } from '../../../src/og/cli.js';
 import { checkBuyer } from '../../../src/og/buyer.js';
 import type { ChainBackend, OrdExplorer } from '../../../src/og/chain.js';
 
@@ -639,6 +639,47 @@ describe('broadcast (P9.18, P9.6)', () => {
         const ctx = { ...ctxOf(dir, keyFile, chainWith(() => null, []), []), network: 'mainnet' as const };
         await expect(stepPrepare(ctx, { file: s.original!.file, mediaType: 'text/markdown', body: 'full', holder: segwit, feeRate: 2 })).rejects.toThrow('is not a taproot (bc1p…) address');
         expect(loadState(dir, 'mainnet').reveal).toBeUndefined();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('a swept state is finished: prepare, fund and broadcast refuse it, and a second sweep too', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        saveState(dir, { ...s, swept: { txid: 'cd'.repeat(32), to: addr(3), amount: '1000', at: '2026-12-03T00:00:00Z' } });
+        const ctx = capped(dir, keyFile, chainWith(() => null, []), []);
+        await expect(stepBroadcast(ctx)).rejects.toThrow('was swept');
+        await expect(stepFund(ctx)).rejects.toThrow('was swept');
+        await expect(stepPrepare(ctx, { file: s.original!.file, mediaType: 'text/markdown', body: 'full', holder: addr(2) })).rejects.toThrow('was swept');
+        await expect(stepSweep(ctx, { to: addr(3) })).rejects.toThrow('already swept');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('on mainnet a sweep goes only to a taproot (bc1p) address', () => {
+      const secret = new Uint8Array(32).fill(9);
+      const inputs = [{ txid: 'ab'.repeat(32), vout: 0, amount: 5000n }];
+      const pub = schnorr.getPublicKey(new Uint8Array(32).fill(7));
+      const segwit = btc.p2wpkh(new Uint8Array([2, ...pub]), btc.NETWORK).address!;
+      const taproot = btc.p2tr(pub, undefined, btc.NETWORK).address!;
+      expect(() => sweepTx({ secret, network: 'mainnet', inputs, to: segwit, feeRate: 2 })).toThrow('not a taproot (bc1p…) address');
+      const ok = sweepTx({ secret, network: 'mainnet', inputs, to: taproot, feeRate: 2 });
+      expect(ok.amount + ok.fee).toBe(5000n);
+      expect(() => sweepTx({ secret, network: 'mainnet', inputs, to: fundingAddress(secret, 'mainnet').address, feeRate: 2 })).toThrow('the funding address itself');
+    });
+
+    test('--fee-rate with no value, or not a positive number, is an error (not Number(true) === 1)', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        const base = ['anchor', 'prepare', '--state', dir, '--key', keyFile, '--network', 'regtest', '--esplora', 'http://127.0.0.1:9', '--ord', 'http://127.0.0.1:9', '--file', s.original!.file, '--media-type', 'text/markdown', '--holder', addr(2)];
+        for (const tail of [['--fee-rate'], ['--fee-rate', 'abc'], ['--fee-rate', '0']]) {
+          await expect(main([...base, ...tail])).rejects.toThrow('--fee-rate needs a positive number');
+        }
+        await expect(main(['anchor', 'sweep', '--state', dir, '--key', keyFile, '--network', 'regtest', '--esplora', 'http://127.0.0.1:9', '--ord', 'http://127.0.0.1:9', '--to', addr(3), '--fee-rate'])).rejects.toThrow('--fee-rate needs a positive number');
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
