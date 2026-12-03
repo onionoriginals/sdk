@@ -71,7 +71,7 @@ import type { AuthorDidEvidence, RetainedAnchor } from "@originals/vh/originals"
 import { hex } from "@scure/base";
 import type { InscriptionRecoveryRecord, InscriptionRecoveryStore } from "../bitcoin/inscription-recovery.js";
 import type { ClockStore } from "./bitcoin.js";
-import { headOf, higherVersion, refusedVersionId, staleHead, type CommitUpdate, type OriginalsStore, type StoredOriginal, type StoredPending, type StoredRefused } from "./store.js";
+import { headOf, higherVersion, mergeRefused, refusedVersionId, staleHead, type CommitUpdate, type OriginalsStore, type StoredOriginal, type StoredPending, type StoredRefused } from "./store.js";
 
 export interface FileStoreFaults {
   /** Called after the new log is durably written, before it replaces the old one. */
@@ -714,6 +714,8 @@ export class FileStore implements OriginalsStore {
     return this.track(async () => {
       const dir = join(this.dirOf(did), "branches");
       await fs.mkdir(dir, { recursive: true });
+      // A refused branch is the only copy of a refused committed entry once the main line moves (D25).
+      await fsyncDir(this.dirOf(did));
       const name = `${hashHex(log)}.jsonl`;
       if ((await this.readText(join(dir, name))) === undefined) await this.writeAtomically(dir, name, log);
     });
@@ -741,10 +743,15 @@ export class FileStore implements OriginalsStore {
     const dir = join(this.dirOf(did), "refused");
     // Under the Original's lock: a concurrent label update cannot be lost between the read and the write.
     return this.track(() => this.serialized(did, async () => {
+      // The refused/ entry itself must survive power loss, or a first refusal could be retried (P6.8).
+      // Synced every time, so a retry after a failed sync still makes it durable.
       await fs.mkdir(dir, { recursive: true });
+      await fsyncDir(this.dirOf(did));
       const name = this.didFile(refusedVersionId(refused));
       const existing = await this.readText(join(dir, name));
-      if (existing === undefined || (JSON.parse(existing) as StoredRefused).entry === refused.entry) await this.writeAtomically(dir, name, JSON.stringify(refused));
+      // Merged, never replaced: a later write for this version cannot lose what the record held (D25).
+      const record = existing === undefined ? refused : mergeRefused(JSON.parse(existing) as StoredRefused, refused);
+      await this.writeAtomically(dir, name, JSON.stringify(record));
     }));
   }
 

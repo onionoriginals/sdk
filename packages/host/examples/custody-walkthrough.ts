@@ -27,6 +27,7 @@ import {
   OriginalsSDK,
   hostedFiles,
   keySigner,
+  readHostAnswer,
   signerPath,
   type HostAnswer,
   type OriginalsSigner,
@@ -34,6 +35,7 @@ import {
   type SubmitResult,
   type Submission,
 } from "@originals/sdk/originals";
+import { FileStore } from "@originals/sdk/originals/fs";
 import { localSigner, multibaseEncode } from "@originals/vh/crypto";
 import { createLog, serializeLog, signWith } from "@originals/vh/log";
 import type { AuthorDidEvidence, AuthorRef, EditorGrant, EditorRef, OriginalsReport } from "@originals/vh/originals";
@@ -96,7 +98,7 @@ function signers(log: string) {
 
 /** The checkpoint of a save the walkthrough expects the host to accept; anything else stops the run. */
 function acceptedAt(result: SubmitResult): string {
-  if (result.status === "stale-parent") throw new Error(`expected the host to accept, got stale-parent at ${result.hostHead}`);
+  if (result.status !== "accepted" && result.status !== "already-accepted") throw new Error(`expected the host to accept, got ${result.status} at ${result.hostHead}`);
   return result.checkpoint;
 }
 
@@ -171,7 +173,7 @@ async function read(url: string): Promise<Uint8Array> {
   return new Uint8Array(await res.arrayBuffer());
 }
 
-/** One device's client for the host's submit route (P6.7). Anything but 200 or 409 is an error, never an answer. */
+/** One device's client for the host's submit route (P6.7), including the typed 422 refusal. */
 function sharedHost(sdk: OriginalsSDK, aliasDid: string): SharedHost {
   const siteKey = didWebvhFilesUrl(aliasDid).slice("https://".length).replace(/\/$/, "");
   return {
@@ -183,9 +185,9 @@ function sharedHost(sdk: OriginalsSDK, aliasDid: string): SharedHost {
         identities: s.identities.flatMap((i) => (typeof i.log === "string" ? [{ did: i.did, log: i.log, ...(i.witness !== undefined ? { witness: i.witness } : {}) }] : [])),
       });
       const res = await call(`/api/originals/submit/${encodeURIComponent(siteKey)}`, { method: "POST", headers: { "content-type": "application/json" }, body });
-      const answer = (await res.json()) as HostAnswer;
-      if (res.status === 200 || (res.status === 409 && answer.status === "stale-parent")) return answer;
-      throw new HostRefused(res.status, answer);
+      const answer: unknown = await res.json();
+      try { return readHostAnswer(res.status, answer); }
+      catch { throw new HostRefused(res.status, answer); }
     },
     accepted: () => sdk.retrieveHosted(aliasDid, read),
   };
@@ -281,7 +283,9 @@ try {
 // Device 2 gets the Original from device 1 as an evidence package.
 const k2 = knowledge();
 k2.known.set(authorDid, authorEvidence());
-const device2 = OriginalsSDK.create({ store: new MemoryStore(), authors: k2.authors, clock });
+const device2Root = join(work, "device2");
+const device2Store = await FileStore.open(device2Root);
+const device2 = OriginalsSDK.create({ store: device2Store, authors: k2.authors, clock });
 print(`device 2 imports device 1's package: ${(await device2.import((await device1.package(did)).bytes)).status}`);
 
 // The seal: publishing this version to the web is an ordinary author entry listing the alias (P3.6; plan 048 §6).
@@ -397,17 +401,21 @@ const SVG6 = svg('<circle r="4" fill="teal"/>');
 const offline = await device2.sign(await device2.prepareEdit(did, { parent: (await device2.get(did)).checkpoint, resource: { bytes: SVG6 }, author: ref(2, v2Id) }), deviceSigner(2));
 label(offline.versionId, "<device 2's offline entry>");
 print(`device 2 signs offline against ${offline.parent}: ${offline.versionId}`);
-try {
-  const answer = await device2.submit(offline, host2);
-  show("device 2 submits (unexpected answer)", answer);
-} catch (error) {
-  show("the host refuses device 2's entry", refusal(error));
-}
-show("device 2 afterwards", {
-  refused: (await device2.refused(did)).map((r) => r.versionId),
-  pending: (await device2.pending(did))?.versionId ?? null,
-  localHead: (await device2.get(did)).checkpoint,
-});
+const answer = await device2.submit(offline, host2);
+if (answer.status !== "historical-authority") throw new Error("expected a historical-authority refusal");
+if (answer.hostHead !== offline.parent || answer.refused.line !== offline.line) throw new Error("refusal changed head or signed bytes");
+show("the host refuses device 2's entry", { status: answer.status, reason: answer.reason, head: answer.hostHead });
+await device2Store.close();
+const reopened2Store = await FileStore.open(device2Root);
+const reopened2 = OriginalsSDK.create({ store: reopened2Store, authors: k2.authors, clock });
+const [kept] = await reopened2.refused(did);
+if (!kept || kept.line !== offline.line || kept.historicalAuthorityReason !== answer.reason
+    || !kept.draft.bytes.size || await reopened2.pending(did)) throw new Error("device 2 lost the refused draft or kept it retryable");
+const localHead = (await reopened2.get(did)).checkpoint;
+if (localHead !== offline.parent) throw new Error("the refused draft became local history");
+show("device 2 after reopening its store", { refused: kept.versionId, reason: kept.historicalAuthorityReason,
+  draftResourceRetained: kept.draft.bytes.size > 0, pending: null, localHead });
+await reopened2Store.close();
 
 // Device 2 hands its change (the bytes) to device 1, which re-signs it against the host's head with a current key.
 const reconciled = await device1.reconcile(did, { host: host1, author: ref(1, v3Id), signer: deviceSigner(1), change: { resource: { bytes: SVG6 } } });

@@ -102,7 +102,7 @@ import { MANIFEST, parentDidOf, parentPath, signerPath, readEvidence, readEviden
 import { HOSTED_PREFIX, assertHostable, type HostedFetch, type RetrievalLimits } from "./hosting.js";
 import { Retrieval, retrievalPlan } from "./retrieval.js";
 import { describeEntry, summarize, type EntrySummary, type OriginalsSigner } from "./signer.js";
-import type { HostAnswer, SharedHost } from "./shared.js";
+import type { HostAnswer, SharedHost, Submission } from "./shared.js";
 import { MemoryStore, headOf, higherVersion, refusedVersionId, staleHead, type OriginalsStore, type StoredRefused } from "./store.js";
 import type { ZipLimits } from "./zip.js";
 import type { PreviewReport } from "./preview.js";
@@ -352,24 +352,35 @@ export interface SignedCandidate {
 }
 
 /**
- * A candidate a shared host refused with a stale-parent conflict (P6.8). It is
- * a valid entry with the same parent as an accepted one, so it is kept for the
- * signer's intended change and is never history: the SDK never commits,
- * packages, publishes, submits or inscribes it.
+ * A candidate a shared host refused for stale parent or historical authority
+ * (P6.8). Kept for the signer's intended change, never used as history: the
+ * SDK never commits, packages, publishes, resubmits or inscribes it.
  */
 export interface RefusedCandidate {
   readonly label: "refused";
   readonly original: string;
   readonly parent: string;
   readonly versionId: string;
-  /** The refused signed entry, exactly as submitted. */
+  /** The parsed refused entry. */
   readonly entry: LogEntry;
+  /** The refused signed entry, exactly as submitted. */
+  readonly line: string;
+  readonly historicalAuthorityReason?: string;
   /** The draft it was signed from: the same entry without its proof, with its new bytes. */
   readonly draft: Draft;
   /** The host's head when it refused. */
   readonly hostHead: string;
   /** The accepted candidate that carried its change, once reconciled. */
   readonly reconciledAs?: string;
+  /**
+   * Entries committed locally after this one, kept with it on a local branch: blocked by this
+   * refusal, not refused by the host themselves (P6.8, D25). Empty unless the entry was committed.
+   */
+  readonly blocked: string[];
+  /** The exact signed lines of the `blocked` entries, in log order, for local recovery (D25). */
+  readonly blockedLines: string[];
+  /** Other exact signed lines of this same version (a re-signed copy), for recovery (D25). */
+  readonly copies: string[];
 }
 
 export type SubmitResult =
@@ -383,7 +394,8 @@ export type SubmitResult =
       behind: boolean;
       original: OriginalView;
     }
-  | { status: "stale-parent"; hostHead: string; refused: RefusedCandidate };
+  | { status: "stale-parent"; hostHead: string; refused: RefusedCandidate }
+  | { status: "historical-authority"; hostHead: string; reason: string; refused: RefusedCandidate };
 
 /** The content a reconciled candidate changes; its parent is always the host's new head. */
 export type ReconciledChange = Pick<EditInput, "name" | "metadata" | "resource">;
@@ -775,6 +787,11 @@ function versionIdOfLine(line: string): string[] {
   }
 }
 
+/** A log line in canonical (JCS) form: equal for any two encodings of the same signed entry (P14.2). */
+function canonicalLine(line: string): string {
+  return canonicalize(parseJson(line));
+}
+
 /** Lines of a log, each ending in its line feed: the leading lines' exact text (P14.2). */
 function serializeLines(logLines: string[]): string {
   return logLines.map((line) => `${line}\n`).join("");
@@ -964,11 +981,14 @@ function aliasesOf(log: string): string[] {
 }
 
 function checkAnswer(answer: unknown, did: string): HostAnswer {
-  const a = answer as Partial<Record<"status" | "checkpoint" | "head", unknown>> | null;
-  const ok =
-    typeof a === "object" && a !== null && typeof a.head === "string" &&
-    (a.status === "stale-parent" || ((a.status === "accepted" || a.status === "already-accepted") && typeof a.checkpoint === "string"));
-  if (!ok) sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host's answer for ${did} is not accepted, already-accepted or stale-parent`);
+  const a = answer as Partial<Record<"status" | "checkpoint" | "head" | "reason", unknown>> | null;
+  const ok = typeof a === "object" && a !== null && (
+    (a.status === "historical-authority" && (a.reason === "key-removed-since" || a.reason === "did-deactivated-since")
+      && (a.head === undefined || (typeof a.head === "string" && a.head.length > 0)))
+    || (typeof a.head === "string" && (a.status === "stale-parent"
+      || ((a.status === "accepted" || a.status === "already-accepted") && typeof a.checkpoint === "string")))
+  );
+  if (!ok) sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host's answer for ${did} does not describe a recognized save outcome`);
   return a as HostAnswer;
 }
 
@@ -1371,7 +1391,9 @@ export class OriginalsSDK {
     const did = originalOf(log);
     const retained: RetainedVersions = { authors: {} };
     const original = did ? await quietly(() => this.store.getRetained(did), undefined) : undefined;
-    if (original) retained.original = original;
+    // D25: a refused committed entry, or one blocked by it, is never the newest known version.
+    const withheld = did ? await this.withheldVersions(did) : new Set<string>();
+    if (original && !withheld.has(original)) retained.original = original;
     const anchor = did && this.store.getRetainedAnchor ? await quietly(() => this.store.getRetainedAnchor!(did), undefined) : undefined;
     if (anchor) retained.anchor = anchor;
     for (const author of signerDidsOf(log)) {
@@ -1379,7 +1401,13 @@ export class OriginalsSDK {
       if (version) retained.authors![author] = version;
     }
     const branches = did ? await quietly(() => this.store.getBranches(did), []) : [];
-    const copies = branches.map((branch, i) => ({ source: `branch-${i + 1}`, log: branch }));
+    // D25: a copy is compared only up to its first refused or blocked entry; those are not history.
+    const cut = (copy: string) => {
+      const all = lines(copy);
+      const k = all.findIndex((line) => withheld.has((JSON.parse(line) as { versionId: string }).versionId));
+      return k < 0 ? copy : serializeLines(all.slice(0, k));
+    };
+    const copies = branches.map((branch, i) => ({ source: `branch-${i + 1}`, log: cut(branch) })).filter((c) => c.log.length > 0);
     // A log that is not this store's committed one is also compared with the committed log, so
     // a shorter log that diverges from local history is a fork, not merely stale (P6.6, P7.8).
     const committed = did ? (await quietly(() => this.store.get(did), undefined))?.log : undefined;
@@ -1416,7 +1444,7 @@ export class OriginalsSDK {
       const known = out.find((p) => p.did === did);
       let held: string | undefined;
       try {
-        held = known ? undefined : (await this.store.get(did))?.log;
+        held = known ? undefined : await this.settledLog(did);
       } catch (error) {
         if (!(error instanceof OriginalsError)) throw error;
       }
@@ -1488,6 +1516,7 @@ export class OriginalsSDK {
   }
 
   private async stored(did: string): Promise<string> {
+    await this.settleRefused(did);
     const stored = await this.store.get(did);
     if (!stored) sdkError("incomplete-evidence", "ORIGINAL_NOT_FOUND", `${did} is not in this store`);
     return stored.log;
@@ -1499,7 +1528,12 @@ export class OriginalsSDK {
    * inscribes these exact lines (P9.17); read state through `get`.
    */
   async committedLog(did: string): Promise<string> {
-    return this.stored(did);
+    // Under the lock: never a log a refusal is part-way through rewinding (D25).
+    return this.exclusive(did, async () => {
+      const log = await this.stored(did);
+      await this.noWithheldPins(log); // P5.24, D25: history pinning a refused parent version is blocked
+      return log;
+    });
   }
 
   /**
@@ -1551,8 +1585,21 @@ export class OriginalsSDK {
    * as `mayResolve` decides for the Original.
    */
   private async read(did: string, options: { checkpoint?: string; bitcoin?: SatEvidence[] }, resolve?: boolean): Promise<OriginalView> {
-    const log = await this.stored(did);
-    const report = await this.verify(log, options.checkpoint, undefined, options.bitcoin, resolve);
+    let log = await this.stored(did);
+    let report = await this.verify(log, options.checkpoint, undefined, options.bitcoin, resolve);
+    // D25: a refusal recorded while this was verified: settled, and read again. A pin into a refused
+    // parent version is refused outright: that history is blocked (P5.24).
+    for (let attempt = 0; ; attempt++) {
+      const stale = await this.exclusive(did, async () => {
+        await this.noWithheldPins(log);
+        const withheld = await this.withheldVersions(did);
+        return versionIds(log).some((id) => withheld.has(id));
+      });
+      if (!stale) break;
+      if (attempt >= 2) sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `${did} keeps changing under refusals; read it again (D25)`);
+      log = await this.stored(did);
+      report = await this.verify(log, options.checkpoint, undefined, options.bitcoin, resolve);
+    }
     await this.retain(report);
     if (options.checkpoint && report.checkpoint !== options.checkpoint) {
       sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `${options.checkpoint} is not a verified checkpoint of ${did}`, { report });
@@ -1636,7 +1683,7 @@ export class OriginalsSDK {
     }
     let held: string | undefined;
     try {
-      held = (await this.store.get(parent.did))?.log;
+      held = await this.settledLog(parent.did);
     } catch (error) {
       if (!(error instanceof OriginalsError)) throw error;
     }
@@ -1886,6 +1933,151 @@ export class OriginalsSDK {
 
   private readonly signedReports = new WeakMap<SignedCandidate, { log: string; report: OriginalsReport }>();
 
+  /**
+   * P6.8, D25: an entry already in local history that a shared host refused for historical authority
+   * stays local history: its refusal record holds its exact signed line and those of the entries
+   * committed after it, and the main line returns to the entry before it. So nothing presents it, or anything after
+   * it, as accepted, bundles, publishes or inscribes it, or builds on it, and reconciliation starts from
+   * the host's head. Idempotent and safe without a lock: a crash part-way, an import or another SDK on
+   * the same store converges here on the next read.
+   */
+  private async settleRefused(did: string): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const log = (await this.store.get(did))?.log;
+      if (!log) return;
+      const records = (await this.store.getRefused(did)).filter((r) => r.historicalAuthorityReason !== undefined);
+      if (records.length === 0) return;
+      const all = lines(log);
+      const idOf = (line: string) => (JSON.parse(line) as { versionId: string }).versionId;
+      const k = all.findIndex((line) => records.some((r) => refusedVersionId(r) === idOf(line)));
+      if (k <= 0) return; // a refused genesis cannot be a shared-host save
+      // The refusal record keeps the descendants' exact lines, written atomically before the main line
+      // moves, so a crash or power loss never loses them; it is not a fork branch (P6.6 is unchanged).
+      const record = records.find((r) => refusedVersionId(r) === idOf(all[k]))!;
+      const descendants = [...new Set([...(record.descendants ?? []), ...all.slice(k + 1)])];
+      // The main-line copy of the refused version is kept too when its signed bytes differ (D25).
+      const copies = [...new Set([...(record.copies ?? []), ...(all[k] !== record.entry ? [all[k]] : [])])];
+      if (descendants.length !== (record.descendants ?? []).length || copies.length !== (record.copies ?? []).length) {
+        await this.store.putRefused(did, { ...record, descendants, ...(copies.length > 0 ? { copies } : {}) });
+      }
+      try {
+        await this.store.commit(did, { expectedHead: headOf(log), log: serializeLines(all.slice(0, k)) });
+        return;
+      } catch (e) {
+        if (!(e instanceof OriginalsError && e.code === "STALE_PARENT")) throw e;
+      }
+    }
+  }
+
+  /** P6.8: these exact signed bytes were refused by a host, whatever became of their version. */
+  private async notRefusedCopy(did: string, candidate: SignedCandidate): Promise<void> {
+    const record = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId);
+    const mine = canonicalLine(candidate.line);
+    if (record && [record.entry, ...(record.copies ?? [])].some((line) => canonicalLine(line) === mine)) {
+      sdkError(record.historicalAuthorityReason === undefined ? "stale-parent" : "unauthorized-key", "CANDIDATE_REFUSED",
+        `this signed copy of ${candidate.versionId} was refused by a shared host and is never sent again (P6.8)`);
+    }
+  }
+
+  /** D25: the versionIds of refused committed entries and of the entries they block. */
+  private async withheldVersions(did: string): Promise<Set<string>> {
+    const out = new Set<string>();
+    for (const r of await this.store.getRefused(did)) {
+      if (r.historicalAuthorityReason === undefined) continue;
+      for (const line of [r.entry, ...(r.descendants ?? [])]) out.add((JSON.parse(line) as { versionId: string }).versionId);
+    }
+    if (out.size === 0) return out;
+    // Derived from the held log as well, never only from what a record managed to store: every entry
+    // after a refused one on the main line is blocked by it, even before settling has recorded it.
+    const held = (await this.store.get(did))?.log;
+    if (held) {
+      const ids = versionIds(held);
+      const k = ids.findIndex((id) => out.has(id));
+      if (k >= 0) for (const id of ids.slice(k + 1)) out.add(id);
+    }
+    return out;
+  }
+
+  /** P5.24, D25: no entry of `log` pins a parent version that a refusal withholds. */
+  private async noWithheldPins(log: string): Promise<void> {
+    for (const line of lines(log)) {
+      const parent = (JSON.parse(line) as { state?: { asset?: { parent?: { did?: unknown; versionId?: unknown } } } }).state?.asset?.parent;
+      if (typeof parent?.did === "string" && typeof parent.versionId === "string") await this.noWithheldAncestry(parent.did, parent.versionId);
+    }
+  }
+
+  /**
+   * P5.24, D25: a pinned parent version, and every version its own entries pin in turn through the
+   * parent logs this store holds, is not one a refusal withholds.
+   */
+  private async noWithheldAncestry(did: string, versionId: string, seen = new Set<string>()): Promise<void> {
+    const key = `${did} ${versionId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    if ((await this.withheldVersions(did)).has(versionId)) {
+      sdkError("unauthorized-key", "PARENT_VERSION_REFUSED", `an entry pins ${versionId} of ${did}, which a shared host refused or blocked (P6.8, D25)`);
+    }
+    // Settled first: a refusal whose rewind did not finish is completed, so its descendants are withheld.
+    await this.settleRefused(did);
+    if ((await this.withheldVersions(did)).has(versionId)) {
+      sdkError("unauthorized-key", "PARENT_VERSION_REFUSED", `an entry pins ${versionId} of ${did}, which a shared host refused or blocked (P6.8, D25)`);
+    }
+    const held = (await this.store.get(did))?.log;
+    if (!held) return;
+    const all = lines(held);
+    const at = all.findIndex((line) => (JSON.parse(line) as { versionId?: unknown }).versionId === versionId);
+    for (const line of all.slice(0, at + 1)) {
+      const parent = (JSON.parse(line) as { state?: { asset?: { parent?: { did?: unknown; versionId?: unknown } } } }).state?.asset?.parent;
+      if (typeof parent?.did === "string" && typeof parent.versionId === "string") await this.noWithheldAncestry(parent.did, parent.versionId, seen);
+    }
+  }
+
+
+  /** D25: under the lock, no exported entry is refused or blocked, and none pins such a version. */
+  private notWithheldExport(did: string, entries: LogEntry[]): Promise<void> {
+    return this.exclusive(did, async () => {
+      const withheld = await this.withheldVersions(did);
+      if (entries.some((e) => withheld.has(e.versionId))) {
+        sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `a shared host refused an entry of ${did} in this checkpoint (P6.8, D25)`);
+      }
+      await this.noWithheldPins(serializeLog(entries));
+    });
+  }
+
+  /** D25: no bundled parent log holds a refused entry or pins a refused version. */
+  private async noWithheldParents(parents: ReadonlyArray<{ did: string; log: string }>): Promise<void> {
+    for (const p of parents) {
+      const withheld = await this.withheldVersions(p.did);
+      if (versionIds(p.log).some((id) => withheld.has(id))) {
+        sdkError("incomplete-evidence", "PARENT_VERSION_REFUSED", `the parent log of ${p.did} holds an entry a shared host refused (P6.8, D25)`);
+      }
+      await this.noWithheldPins(p.log);
+    }
+  }
+
+  /** A held log after settling any refusal in it (D25), or undefined when this store holds none. */
+  private async settledLog(did: string): Promise<string | undefined> {
+    await this.settleRefused(did);
+    return (await this.store.get(did))?.log;
+  }
+
+  /**
+   * One local decision at a time in this SDK, across all Originals: a refusal and a local commit,
+   * import, send or export can never interleave, even when they concern related Originals (a parent
+   * and its child), so a version is never both refused and used (P6.8, D25). Host calls and `authors`
+   * resolvers always run outside it, and no locked section takes it again, so it cannot deadlock.
+   * `did` names the Original concerned; the lock itself is shared.
+   */
+  private readonly decisions = new Map<string, Promise<unknown>>();
+  private exclusive<T>(_did: string, fn: () => Promise<T>): Promise<T> {
+    const did = "*";
+    const run = (this.decisions.get(did) ?? Promise.resolve()).then(fn);
+    const settled = run.then(() => undefined, () => undefined);
+    this.decisions.set(did, settled);
+    void settled.then(() => { if (this.decisions.get(did) === settled) this.decisions.delete(did); });
+    return run;
+  }
+
   private requireSigner(signer: OriginalsSigner, original: string): void {
     // Holding evidence is not authority (P8.4): with no usable signer there is nothing to sign with.
     if (typeof signer !== "object" || signer === null || typeof signer.sign !== "function") {
@@ -1895,14 +2087,26 @@ export class OriginalsSDK {
 
   /** A refused candidate is never signed, committed or submitted again (P6.8). */
   private async notRefused(did: string, versionId: string): Promise<void> {
-    if ((await this.store.getRefused(did)).some((r) => refusedVersionId(r) === versionId)) {
-      sdkError("stale-parent", "CANDIDATE_REFUSED", `${versionId} was refused by a shared host; reconcile it into a new candidate against the new head (P6.8)`);
+    const refused = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === versionId);
+    // A stale-parent record of a version that is accepted history (another signed copy was accepted)
+    // only keeps that copy's bytes: it does not refuse the accepted version (P6.8).
+    const accepted = refused?.historicalAuthorityReason === undefined && refused !== undefined
+      && versionIds((await this.store.get(did))?.log ?? "").includes(versionId);
+    if (refused && !accepted) {
+      sdkError(refused.historicalAuthorityReason === undefined ? "stale-parent" : "unauthorized-key",
+        "CANDIDATE_REFUSED", `${versionId} was refused by a shared host; reconcile it into a new candidate against the current head (P6.8)`);
+    }
+    // D25: an entry blocked by a refusal of an entry before it is never sent, committed or reported accepted.
+    if ((await this.withheldVersions(did)).has(versionId)) {
+      sdkError("unauthorized-key", "CANDIDATE_REFUSED", `${versionId} descends from an entry a shared host refused; reconcile from the host's head (P6.8, D25)`);
     }
   }
 
+
   /** The stored log a draft extends, its parent entry for the signer (P5.11), and whether that is after anchoring. */
   private async signingContext(draft: Draft): Promise<SigningContext> {
-    const stored = (await this.store.get(draft.original))?.log ?? "";
+    // D25: never sign on a refused entry, even one a crash left on the main line.
+    const stored = (await this.settledLog(draft.original)) ?? "";
     const head = headOf(stored);
     if (head !== draft.parent) throw staleHead(draft.original, draft.parent, head);
     // The parent entry, so the signer can tell what this entry changes (P5.11).
@@ -1950,7 +2154,7 @@ export class OriginalsSDK {
     if (pinned) {
       let held: string | undefined;
       try {
-        held = (await this.store.get(pinned.did))?.log;
+        held = await this.settledLog(pinned.did);
       } catch (error) {
         if (!(error instanceof OriginalsError)) throw error;
       }
@@ -2125,9 +2329,12 @@ export class OriginalsSDK {
 
   /** Verify and durably commit a cosigned draft once every signer it names has signed (P5.19; P6.1, P6.2, P6.4). */
   async commitDraft(draft: Draft): Promise<CommitResult> {
-    const stored = (await this.store.get(draft.original))?.log ?? "";
+    const stored = (await this.settledLog(draft.original)) ?? "";
     if (versionIds(stored).includes(draft.entry.versionId)) {
-      return { status: "duplicate", original: await this.get(draft.original) };
+      const original = await this.get(draft.original);
+      // D25: refused meanwhile: a refusal, never a duplicate.
+      await this.exclusive(draft.original, () => this.notRefused(draft.original, draft.entry.versionId));
+      return { status: "duplicate", original };
     }
     return this.commitCandidate(await this.finalizeDraft(draft));
   }
@@ -2136,17 +2343,47 @@ export class OriginalsSDK {
   async commit(draft: Draft, signer: OriginalsSigner | OriginalsSigner[]): Promise<CommitResult> {
     for (const s of Array.isArray(signer) ? signer : [signer]) this.requireSigner(s, draft.original);
     if (Array.isArray(signer) && signer.length === 0) this.requireSigner(undefined as never, draft.original);
-    const stored = (await this.store.get(draft.original))?.log ?? "";
+    const stored = (await this.settledLog(draft.original)) ?? "";
     if (versionIds(stored).includes(draft.entry.versionId)) {
-      return { status: "duplicate", original: await this.get(draft.original) };
+      const original = await this.get(draft.original);
+      // D25: refused meanwhile: a refusal, never a duplicate.
+      await this.exclusive(draft.original, () => this.notRefused(draft.original, draft.entry.versionId));
+      return { status: "duplicate", original };
     }
     return this.commitCandidate(await this.sign(draft, signer));
   }
 
   /** Store a verified candidate's new bytes, then replace the log atomically (P6.2). */
   private async commitCandidate(candidate: SignedCandidate): Promise<CommitResult> {
+    const log = await this.exclusive(candidate.original, () => this.commitCandidateLocked(candidate));
+    return this.finishCommit(candidate, log);
+  }
+
+  /** Verify and report a committed candidate, outside the lock: an `authors` resolver may call back in. */
+  private async finishCommit(candidate: SignedCandidate, log: string): Promise<CommitResult> {
+    const signed = this.signedReports.get(candidate);
+    const report = signed?.log === log ? signed.report : await this.verify(log);
+    await this.retain(report);
+    // Refused or blocked while this was verified: the refusal stands and the result is never reported (D25).
+    await this.exclusive(candidate.original, async () => {
+      await this.notRefused(candidate.original, candidate.versionId);
+      await this.notPinnedToWithheld(candidate);
+    });
+    return { status: "committed", original: this.view(candidate.original, report), ...(candidate.preview ? { preview: candidate.preview } : {}) };
+  }
+
+  /** P5.24, D25: an entry pinning a parent version that a refusal withholds is never sent or committed. */
+  private async notPinnedToWithheld(candidate: SignedCandidate): Promise<void> {
+    await this.noWithheldPins(candidate.line);
+  }
+
+
+  private async commitCandidateLocked(candidate: SignedCandidate): Promise<string> {
     uncheckedNotKept(candidate, "committed");
     await this.notRefused(candidate.original, candidate.versionId);
+    await this.notPinnedToWithheld(candidate);
+    // P6.8, D25: never build on a refused entry, even one a crash left on the main line.
+    await this.settleRefused(candidate.original);
     const stored = (await this.store.get(candidate.original))?.log ?? "";
     const log = stored + serializeLog([candidate.entry]);
     for (const [digest, bytes] of candidate.bytes) await this.store.putResource(digest, bytes);
@@ -2157,10 +2394,12 @@ export class OriginalsSDK {
       await this.store.putBodyChoice?.(candidate.original, candidate.versionId, "full");
     }
     await this.store.commit(candidate.original, { expectedHead: candidate.parent, log });
-    const signed = this.signedReports.get(candidate);
-    const report = signed?.log === log ? signed.report : await this.verify(log);
-    await this.retain(report);
-    return { status: "committed", original: this.view(candidate.original, report), ...(candidate.preview ? { preview: candidate.preview } : {}) };
+    // Another SDK on this store may have recorded a refusal of this entry meanwhile: it wins (D25).
+    if ((await this.store.getRefused(candidate.original)).some((r) => refusedVersionId(r) === candidate.versionId)) {
+      await this.settleRefused(candidate.original);
+      await this.notRefused(candidate.original, candidate.versionId);
+    }
+    return log;
   }
 
   // ---------------------------------------------------------------- shared hosts
@@ -2176,9 +2415,34 @@ export class OriginalsSDK {
     if (candidate?.kind !== "candidate" || typeof candidate.line !== "string") sdkError("invalid-evidence", "INPUT_INVALID", "submit takes a candidate from sign()");
     uncheckedNotKept(candidate, "submitted");
     const did = candidate.original;
+    // Local steps hold the Original's lock; the host call does not, so a host that calls back into
+    // this SDK cannot deadlock it. The decision re-reads local state after the answer.
+    const withEntry = await this.exclusive(did, () => this.prepareSubmission(candidate));
+    // Evidence is gathered outside the lock too: an `authors` resolver may call back into this SDK.
+    const sending = await this.submissionOf(candidate, withEntry);
+    // Refused meanwhile (another submit's answer while evidence was gathered): never sent (P6.8).
+    await this.exclusive(did, async () => {
+      await this.notRefused(did, candidate.versionId);
+      await this.notRefusedCopy(did, candidate);
+      // Its parent refused meanwhile: the candidate is blocked by that refusal too (D25).
+      if (candidate.parent !== null) await this.notRefused(did, candidate.parent);
+      await this.notPinnedToWithheld(candidate);
+      await this.noWithheldParents(sending.parents ?? []);
+    });
+    const answer = checkAnswer(await host.submit(sending), did);
+    const finish = await this.exclusive(did, () => this.decideSubmission(candidate, answer));
+    return finish();
+  }
+
+  /** The local checks and the pending record, under the lock; returns the log the entry extends. */
+  private async prepareSubmission(candidate: SignedCandidate): Promise<string> {
+    const did = candidate.original;
     await this.notRefused(did, candidate.versionId);
+    await this.notRefusedCopy(did, candidate);
+    await this.notPinnedToWithheld(candidate);
     const stored = await this.stored(did);
-    const committed = lines(stored).includes(candidate.line);
+    // Any encoding of these signed bytes in local history is this entry (P14.2): retried byte-identical (P6.7).
+    const committed = lines(stored).map(canonicalLine).includes(canonicalLine(candidate.line));
     if (!committed && headOf(stored) !== candidate.parent) throw staleHead(did, candidate.parent, headOf(stored));
     // A shared host serves what it accepts (P6.7): nothing it could not serve is sent (P8.5, P14.13).
     assertHostable(committed ? stored : `${stored.trimEnd()}\n${candidate.line}`, this.options.hostedResourceLimit);
@@ -2186,41 +2450,145 @@ export class OriginalsSDK {
     // same signed bytes (P6.4). Staged bytes are content addressed and never a version on their own (P6.1).
     for (const [digest, bytes] of candidate.bytes) await this.store.putResource(digest, bytes);
     await this.store.putPending(did, { parent: candidate.parent, entry: candidate.line });
+    return committed ? stored : `${stored.trimEnd()}\n${candidate.line}\n`;
+  }
+
+  private async submissionOf(candidate: SignedCandidate, withEntry: string): Promise<Submission> {
+    const did = candidate.original;
     // The host takes resource versions only: a preview is not one (P9.30), and it stays with this store.
     const versions = new Set((candidate.entry.state as unknown as EntryState).transitions.map((t) => t.to));
-    const withEntry = committed ? stored : `${stored.trimEnd()}\n${candidate.line}\n`;
     const identities: AuthorDidEvidence[] = await this.authorEvidence(withEntry);
     // P5.25, P7.1: a child's entry is checked against its parent's log through the highest pin, with
     // the parent's signers, so the host gets them as a package would carry them. A parent this store
     // does not hold is not sent; the host then refuses the entry as incomplete, never accepts it.
     const { parents } = await this.parentEvidence(withEntry, identities, []);
-    const answer = checkAnswer(
-      await host.submit({
-        original: did,
-        entry: candidate.line,
-        resources: Object.fromEntries([...candidate.bytes].filter(([digest]) => versions.has(digest))),
-        identities,
-        ...(parents.length > 0 ? { parents } : {}),
-      }),
-      did,
-    );
-    if (answer.status === "stale-parent") {
-      if (answer.head === candidate.parent) sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host refused ${candidate.versionId} as stale while naming its parent as the head`);
-      await this.store.putPending(did, null);
-      // Already local history: the host and this store have diverged, which is a fork, not a refusal (P6.6).
-      if (committed) {
-        sdkError("fork", "HOST_DIVERGES", `${candidate.versionId} is committed locally but the host's head ${answer.head} does not extend it; sync keeps the host's branch beside local history (P6.6)`, { hostHead: answer.head });
+    return {
+      original: did,
+      entry: candidate.line,
+      resources: Object.fromEntries([...candidate.bytes].filter(([digest]) => versions.has(digest))),
+      identities,
+      ...(parents.length > 0 ? { parents } : {}),
+    };
+  }
+
+  /** Clear the pending slot only if it still holds this entry: another submit may have filled it since. */
+  private async clearPending(did: string, line: string): Promise<void> {
+    if ((await this.store.getPending(did))?.entry === line) await this.store.putPending(did, null);
+  }
+
+  /**
+   * The local decision on a host's answer, under the lock. Returns what is left to do outside it,
+   * so nothing that may call an `authors` resolver runs while the lock is held.
+   */
+  private async decideSubmission(candidate: SignedCandidate, answer: HostAnswer): Promise<() => Promise<SubmitResult>> {
+    const done = (result: SubmitResult) => () => Promise.resolve(result);
+    const did = candidate.original;
+    // Committed if any signed copy of this version is on the main line, not only these exact bytes (D25).
+    const committed = versionIds(await this.stored(did)).includes(candidate.versionId);
+    if (answer.status === "stale-parent" || answer.status === "historical-authority") {
+      const historical = answer.status === "historical-authority";
+      const hostHead = answer.head ?? candidate.parent;
+      // The legacy 422 omitted head but was returned only after a parent match.
+      if (candidate.parent === null || hostHead === null
+          || (historical ? hostHead !== candidate.parent : hostHead === candidate.parent)) {
+        sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host's refusal of ${candidate.versionId} is inconsistent with its parent`);
       }
-      const record: StoredRefused = { label: "refused", parent: candidate.parent!, entry: candidate.line, hostHead: answer.head };
+      const record: StoredRefused = { label: "refused", parent: candidate.parent, entry: candidate.line, hostHead,
+        ...(historical ? { historicalAuthorityReason: answer.reason } : {}) };
+      // Already local history and refused for historical authority: not a fork (P6.8, D25). The refusal
+      // is recorded first, then the entry, and anything after it, is kept as a refused branch and the
+      // main line returns to its parent, so the entry is never sent, presented, bundled or built on again.
+      // A historical refusal already recorded for this entry is kept as it is: never replaced by a later
+      // answer, historical or stale-parent, so the descendants it holds are never lost.
+      const earlier = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId);
+      if (earlier?.historicalAuthorityReason !== undefined) {
+        // This copy's exact bytes are kept beside the record when they differ (D25).
+        if (candidate.line !== earlier.entry && !(earlier.copies ?? []).includes(candidate.line)) {
+          await this.store.putRefused(did, { ...earlier, copies: [...(earlier.copies ?? []), candidate.line] });
+        }
+        await this.settleRefused(did);
+        await this.clearPending(did, candidate.line);
+        const kept = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId)!;
+        return done({ status: "historical-authority", hostHead: kept.hostHead, reason: kept.historicalAuthorityReason!, refused: await this.hydrateRefused(did, kept) });
+      }
+      // Another signed copy of this version already refused as stale-parent: that record is upgraded in
+      // place (one record per version) and this copy's exact bytes are kept beside it; it then settles.
+      const sameVersion = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId);
+      if (sameVersion && historical) {
+        const copies = [...new Set([...(sameVersion.copies ?? []), ...(candidate.line !== sameVersion.entry ? [candidate.line] : [])])];
+        await this.store.putRefused(did, { ...sameVersion, hostHead, historicalAuthorityReason: answer.reason, ...(copies.length > 0 ? { copies } : {}) });
+        await this.settleRefused(did);
+        await this.clearPending(did, candidate.line);
+        const kept = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId)!;
+        return done({ status: "historical-authority", hostHead, reason: answer.reason, refused: await this.hydrateRefused(did, kept) });
+      }
+      if (committed && historical) {
+        await this.store.putRefused(did, record);
+        await this.settleRefused(did);
+        await this.clearPending(did, candidate.line);
+        const kept = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId)!;
+        return done({ status: "historical-authority", hostHead, reason: answer.reason, refused: await this.hydrateRefused(did, kept) });
+      }
+      // Already local history: retain that branch, not a refused copy of history (P6.6).
+      // This very entry, in any encoding, is local history: the committed-entry path, never a refused copy.
+      if (!historical && lines(await this.stored(did)).map(canonicalLine).includes(canonicalLine(candidate.line))) {
+        await this.clearPending(did, candidate.line);
+        sdkError("fork", "HOST_DIVERGES", `${candidate.versionId} is committed locally but not accepted at the host's head ${hostHead}; sync keeps the host's branch beside local history (P6.6)`, { hostHead });
+      }
+      if (sameVersion && !historical) {
+        // Another copy of a version already refused: this copy's bytes are kept beside the record (D25).
+        if (candidate.line !== sameVersion.entry && !(sameVersion.copies ?? []).includes(candidate.line)) {
+          await this.store.putRefused(did, { ...sameVersion, copies: [...(sameVersion.copies ?? []), candidate.line] });
+        }
+        await this.clearPending(did, candidate.line);
+        const kept = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId)!;
+        return done({ status: "stale-parent", hostHead, refused: await this.hydrateRefused(did, kept) });
+      }
+      // Another signed copy of this version is local history, not these bytes: this copy is kept,
+      // labelled refused, beside it, and the answer is reported as the stale-parent it is (P6.8, D25).
+      // Compared in canonical form: any encoding of these signed bytes already in local history is this entry (P14.2).
+      if (committed && !historical && !lines(await this.stored(did)).map(canonicalLine).includes(canonicalLine(candidate.line))) {
+        await this.store.putRefused(did, record);
+        await this.clearPending(did, candidate.line);
+        const kept = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId)!;
+        return done({ status: "stale-parent", hostHead, refused: await this.hydrateRefused(did, kept) });
+      }
+      if (committed) {
+        await this.clearPending(did, candidate.line);
+        sdkError("fork", "HOST_DIVERGES", `${candidate.versionId} is committed locally but not accepted at the host's head ${hostHead}; sync keeps the host's branch beside local history (P6.6)`, { hostHead });
+      }
+      // Persist the irreversible decision first. If deleting pending fails, pending() suppresses this same entry.
       await this.store.putRefused(did, record);
-      return { status: "stale-parent", hostHead: answer.head, refused: await this.hydrateRefused(did, record) };
+      if (historical) await this.settleRefused(did);
+      await this.clearPending(did, candidate.line);
+      const settled = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId) ?? record;
+      const refused = await this.hydrateRefused(did, settled);
+      return done(historical
+        ? { status: "historical-authority", hostHead, reason: answer.reason, refused }
+        : { status: "stale-parent", hostHead, refused });
+    }
+    if (answer.head === candidate.parent) {
+      sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host accepted ${candidate.versionId} but names its parent ${answer.head} as the head`);
     }
     if (answer.checkpoint !== candidate.versionId) {
       sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host answered for ${answer.checkpoint}, not ${candidate.versionId}`);
     }
-    const original = committed ? await this.get(did) : (await this.commitCandidate(candidate)).original;
-    await this.store.putPending(did, null);
-    return { status: answer.status, checkpoint: candidate.versionId, hostHead: answer.head, behind: answer.head !== candidate.versionId, original };
+    // These exact bytes refused meanwhile by another host's answer: the refusal stands (P6.8).
+    await this.notRefusedCopy(did, candidate);
+    const log = committed ? undefined : await this.commitCandidateLocked(candidate);
+    await this.clearPending(did, candidate.line);
+    const status = answer.status, hostHead = answer.head;
+    return async () => {
+      const original = log === undefined ? await this.get(did) : (await this.finishCommit(candidate, log)).original;
+      // Refused or blocked by another host's answer while this was verified: the refusal stands (D25).
+      await this.exclusive(did, async () => {
+        await this.notRefused(did, candidate.versionId);
+        await this.notRefused(did, original.checkpoint);
+        await this.notRefusedCopy(did, candidate);
+        await this.noWithheldPins((await this.store.get(did))?.log ?? "");
+      });
+      return { status, checkpoint: candidate.versionId, hostHead, behind: hostHead !== candidate.versionId, original };
+    };
   }
 
   /**
@@ -2231,6 +2599,9 @@ export class OriginalsSDK {
   async pending(did: string): Promise<SignedCandidate | undefined> {
     const record = await this.store.getPending(did);
     if (!record) return undefined;
+    if ((await this.store.getRefused(did)).some((r) => refusedVersionId(r) === (JSON.parse(record.entry) as { versionId: string }).versionId)) return undefined;
+    // D25: an entry on a refused or blocked parent is blocked by that refusal, never offered for retry.
+    if (record.parent !== null && (await this.withheldVersions(did)).has(record.parent)) return undefined;
     const entry = parseJson(record.entry) as unknown as LogEntry;
     const { proof: _proof, ...unsigned } = entry;
     const parentLine = lines((await this.store.get(did))?.log ?? "").find((line) => (JSON.parse(line) as { versionId?: unknown }).versionId === record.parent);
@@ -2241,6 +2612,13 @@ export class OriginalsSDK {
       const checked = data && (await checkedBytes(data, t.to));
       if (checked) bytes.set(t.to, checked);
     }
+    // D25: refused meanwhile (another submit's answer during the reads above): not offered for retry.
+    const blocked = await this.exclusive(did, async () => {
+      const withheld = await this.withheldVersions(did);
+      return (await this.store.getRefused(did)).some((r) => refusedVersionId(r) === entry.versionId)
+        || (record.parent !== null && withheld.has(record.parent)) || (await this.store.getPending(did))?.entry !== record.entry;
+    });
+    if (blocked) return undefined;
     return { kind: "candidate", original: did, parent: record.parent, versionId: entry.versionId, entry, line: record.entry, summary: summarize(unsigned, previous), bytes };
   }
 
@@ -2264,7 +2642,10 @@ export class OriginalsSDK {
     }
     const summary = summarize(unsigned, previous);
     const draft: Draft = { kind: "draft", signed: false, original: did, parent: record.parent, entry: unsigned, summary, display: describeEntry(summary), bytes };
-    return { label: "refused", original: did, parent: record.parent, versionId: entry.versionId, entry, draft, hostHead: record.hostHead, ...(record.reconciledAs ? { reconciledAs: record.reconciledAs } : {}) };
+    const blocked = (record.descendants ?? []).map((line) => (JSON.parse(line) as { versionId: string }).versionId);
+    return { label: "refused", original: did, parent: record.parent, versionId: entry.versionId, entry, line: record.entry, draft, hostHead: record.hostHead, blocked, blockedLines: [...(record.descendants ?? [])], copies: [...(record.copies ?? [])],
+      ...(record.historicalAuthorityReason === undefined ? {} : { historicalAuthorityReason: record.historicalAuthorityReason }),
+      ...(record.reconciledAs ? { reconciledAs: record.reconciledAs } : {}) };
   }
 
   /**
@@ -2277,7 +2658,7 @@ export class OriginalsSDK {
   }
 
   /**
-   * Reconcile after a stale-parent conflict (P6.8): fetch and verify the
+   * Reconcile a refused candidate (P6.8): fetch and verify the
    * host's new head, prepare a candidate with the caller's reconciled change
    * against it, show the signer the change from the new head (P5.11) and
    * submit what the signer signs. The SDK never merges and never signs on its
@@ -2292,20 +2673,31 @@ export class OriginalsSDK {
     for (const s of Array.isArray(signers) ? signers : [signers]) this.requireSigner(s as OriginalsSigner, did);
     const kept = input.refused === undefined ? undefined : (await this.refused(did)).find((r) => r.versionId === input.refused);
     if (input.refused !== undefined && !kept) sdkError("invalid-evidence", "REFUSED_NOT_FOUND", `${input.refused} is not a refused candidate of ${did}`);
-    const synced = await this.sync(did, input.host);
+    const accepted = await input.host.accepted(did);
+    const synced = await this.importContents(accepted, did, "host");
     if (synced.status === "conflict") {
       sdkError("fork", "HOST_DIVERGES", `the host's history of ${did} diverges from local history; it is kept as a branch (P6.6)`, { report: synced.original.report });
     }
-    const head = synced.original;
+    // P6.8: reconciliation starts from the host's head, even when local history is ahead of it.
+    const hostIds = versionIds(accepted.log);
+    const hostHead = hostIds[hostIds.length - 1];
+    const localHead = headOf(await this.stored(did));
+    if (localHead !== hostHead) {
+      sdkError("stale-parent", "LOCAL_AHEAD_OF_HOST", `local history of ${did} is at ${localHead}, ahead of the host's head ${hostHead}; submit or resolve the local entries first (P6.8)`);
+    }
+    const head = await this.get(did, { checkpoint: hostHead });
     const change = typeof input.change === "function" ? await input.change({ head, ...(kept ? { refused: kept } : {}) }) : input.change;
     if (typeof change !== "object" || change === null) sdkError("invalid-evidence", "RECONCILE_CHANGE_REQUIRED", "reconcile needs the reconciled change; the SDK never merges (P6.8)");
     exactKeys(change, ["name", "metadata", "resource"], "reconciled change");
     const draft = await this.prepareEdit(did, { ...change, parent: head.checkpoint, author: input.author });
     const result = await this.submit(await this.sign(draft, signers as OriginalsSigner), input.host);
     // The refused candidate stays, labelled with what carried its change (P6.8).
-    if (result.status !== "stale-parent" && kept) {
-      const record = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === kept.versionId);
-      if (record) await this.store.putRefused(did, { ...record, reconciledAs: draft.entry.versionId });
+    if ((result.status === "accepted" || result.status === "already-accepted") && kept) {
+      await this.exclusive(did, async () => {
+        // Read and written under the lock, so a copy recorded meanwhile is never overwritten (D25).
+        const record = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === kept.versionId);
+        if (record) await this.store.putRefused(did, { ...record, reconciledAs: draft.entry.versionId });
+      });
     }
     return result;
   }
@@ -2377,6 +2769,16 @@ export class OriginalsSDK {
       completeness: missing.length === 0 ? "complete" : "partial",
       missing,
     };
+    // D25: refused while this was assembled (another call's answer during the reads above): never
+    // exported. Checked under the lock, so no refusal lands part-way through the checks.
+    await this.exclusive(did, async () => {
+      const withheld = await this.withheldVersions(did);
+      if (versionIds(log).some((id) => withheld.has(id))) {
+        sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `${view.checkpoint} is not a verified checkpoint of ${did}: a shared host refused an entry in it (P6.8, D25)`);
+      }
+      await this.noWithheldPins(log);
+      await this.noWithheldParents(parents);
+    });
     return { bytes: writeEvidence({ manifest, log: prefix, authors, bytes, ...(parents.length > 0 ? { parents } : {}) }), manifest };
   }
 
@@ -2392,7 +2794,7 @@ export class OriginalsSDK {
     for (let did = parentDidOf(prefix), pin = lastPin(prefix); did !== undefined && pin !== undefined && parents.length < ORIGINALS_LIMITS.parents;) {
       let held: string | undefined;
       try {
-        held = (await this.store.get(did))?.log;
+        held = await this.settledLog(did);
       } catch (error) {
         if (!(error instanceof OriginalsError)) throw error;
       }
@@ -2633,9 +3035,17 @@ export class OriginalsSDK {
     }
     if (requireResources) await this.requireHeld(contents, r);
     // P5.25: the parent logs the child verified against are kept, where this store holds none.
+    // P5.24, D25: no log in the copy, the Original's or a parent's, may pin a version a refusal withholds.
+    for (const log of [contents.log, ...(contents.parents ?? []).map((p) => p.log)]) await this.noWithheldPins(log);
     for (const parent of contents.parents ?? []) {
       if (!r.parentAuthority || r.parentAuthority.status !== "verified") break;
-      if (!(await this.store.get(parent.did))) await this.store.commit(parent.did, { expectedHead: null, log: parent.log });
+      await this.exclusive(parent.did, async () => {
+        if (await this.store.get(parent.did)) return;
+        // P5.24, D25: checked again right before it is stored, with every other bundled parent log, so
+        // an ancestor reached only through the bundle is covered too.
+        await this.noWithheldParents(contents.parents ?? []);
+        await this.store.commit(parent.did, { expectedHead: null, log: parent.log });
+      });
     }
     return this.storeImport(contents, r, from);
   }
@@ -2662,6 +3072,34 @@ export class OriginalsSDK {
     // Importing a carried file is never an opt-in (P7.13): its own read resolves only on the caller's,
     // whether or not the Original was already held.
     const result = async (status: ImportResult["status"]): Promise<ImportResult> => ({ status, original: await this.read(did, {}, carried ? carried.resolveSigners : undefined) });
+    // The store decision runs under the Original's lock, so it never interleaves with a refusal; the
+    // verifying read that reports it runs outside the lock (an \`authors\` resolver may call back in).
+    const status = await this.exclusive(did, () => this.storeImportLocked(contents, r, from, did, incoming, marked));
+    return result(status);
+  }
+
+  private async storeImportLocked(
+    contents: Pick<EvidenceContents, "log" | "authors" | "bytes">, r: OriginalsReport, from: "package" | "host" | "fetched",
+    did: string, incoming: string[], marked: boolean,
+  ): Promise<ImportResult["status"]> {
+    const result = (status: ImportResult["status"]) => status;
+    await this.settleRefused(did);
+    const local = (await this.store.get(did))?.log;
+    // P5.24, D25: checked again under the lock, so a refusal recorded meanwhile is honoured, over the
+    // Original's log and every bundled parent log the verification relied on, held here or not.
+    await this.noWithheldPins(contents.log);
+    await this.noWithheldParents((contents as { parents?: Array<{ did: string; log: string }> }).parents ?? []);
+    // D25: a copy whose only difference is entries a refusal withholds brings nothing new.
+    const withheld = await this.withheldVersions(did);
+    const cutAt = incoming.findIndex((id) => withheld.has(id));
+    if (local && cutAt >= 0) {
+      const have = versionIds(local);
+      const kept = incoming.slice(0, cutAt);
+      if (kept.length <= have.length && kept.every((id, i) => have[i] === id)) {
+        await this.keepBytes(contents, local);
+        return result(kept.length === have.length ? "already-current" : "kept-newer-local");
+      }
+    }
     if (local) {
       const have = versionIds(local);
       const sharesPrefix = (a: string[], b: string[]) => a.every((id, i) => b[i] === id);
@@ -2677,14 +3115,27 @@ export class OriginalsSDK {
       }
     }
     // A refused candidate is never history (P6.8): a log carrying one is kept as a branch, a fork (P6.6).
-    const refused = new Set((await this.store.getRefused(did)).map(refusedVersionId));
-    if (incoming.some((id) => refused.has(id))) {
+    // A stale-parent record of a version that is already local history keeps another copy's bytes only;
+    // it does not make a log extending that history a fork (P6.8).
+    const localIds = new Set(local ? versionIds(local) : []);
+    const refused = new Set((await this.store.getRefused(did))
+      .filter((r) => r.historicalAuthorityReason !== undefined || !localIds.has(refusedVersionId(r)))
+      .map(refusedVersionId));
+    // Exact refused bytes are never history, even for a version another copy of which is (P6.8).
+    const records = await this.store.getRefused(did);
+    // Compared in canonical (JCS) form: a re-encoding of the refused bytes is the same signed entry (P14.2).
+    const refusedLines = new Set(records.flatMap((r) => [r.entry, ...(r.copies ?? [])]).map(canonicalLine));
+    const localLines = new Set((local ? lines(local) : []).map(canonicalLine));
+    const carriesRefusedCopy = lines(contents.log).map(canonicalLine).some((line) => refusedLines.has(line) && !localLines.has(line));
+    if (carriesRefusedCopy || incoming.some((id) => refused.has(id))) {
       await this.keepEvidence(contents, r, from);
       await this.store.putBranch(did, contents.log);
       return result("conflict");
     }
     await this.keepEvidence(contents, r, from);
     await this.store.commit(did, { expectedHead: headOf(local), log: contents.log });
+    // A refusal recorded meanwhile, here or by another SDK on this store, is settled at once (D25).
+    await this.settleRefused(did);
     if (marked) await this.store.putCarriedImport?.(did);
     return result("imported");
   }
@@ -2785,6 +3236,7 @@ export class OriginalsSDK {
   async carriedDisclosure(did: string, options?: CarryOptions): Promise<CarriedDisclosure> {
     options = optionsObject(options, ["checkpoint", "bitcoin"], "carry options");
     const { entries } = await this.carriedCheckpoint(did, options);
+    await this.notWithheldExport(did, entries);
     return carriedDisclosure(entries);
   }
 
@@ -2801,6 +3253,8 @@ export class OriginalsSDK {
     options = optionsObject(options, ["checkpoint", "bitcoin", "disclosed"], "carry options");
     const { entries, version } = await this.carriedCheckpoint(did, options);
     const bytes = await writeCarriedFile(version, entries, { disclosed: options.disclosed });
+    // D25: refused while this was written (another call's answer meanwhile): never exported.
+    await this.notWithheldExport(did, entries);
     const disclosure = carriedDisclosure(entries);
     return { kind: "carried-file", bytes, original: disclosure.original, checkpoint: disclosure.checkpoint, mediaType: disclosure.mediaType, carrier: disclosure.carrier, disclosure };
   }

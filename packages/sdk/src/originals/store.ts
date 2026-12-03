@@ -36,11 +36,31 @@ export interface CommitUpdate {
 }
 
 /**
- * A signed candidate a shared host refused with a stale-parent conflict
- * (P6.7, P6.8). It is a valid entry with the same parent as an accepted one,
- * so it is never history: it is kept so the signer's intended change is not
- * lost, and reconciled into a new candidate against the new head.
+ * A signed candidate a shared host definitively refused (P6.7, P6.8),
+ * for a stale parent or historical authority. It is not history: it is
+ * kept so the signer's change can be reconciled in a new candidate.
  */
+/**
+ * D25: merge a later write for the same version into a refusal record. The first signed entry stays;
+ * every other signed copy and every descendant line is kept; a historical-authority reason is never
+ * removed; the newer host head and reconciliation label win. Nothing a record held is lost.
+ */
+export function mergeRefused(existing: StoredRefused, incoming: StoredRefused): StoredRefused {
+  const union = (a: string[] = [], b: string[] = []) => [...new Set([...a, ...b])];
+  const copies = union(existing.copies, [...(incoming.entry !== existing.entry ? [incoming.entry] : []), ...(incoming.copies ?? [])]).filter((l) => l !== existing.entry);
+  const descendants = union(existing.descendants, incoming.descendants);
+  const reason = incoming.historicalAuthorityReason ?? existing.historicalAuthorityReason;
+  const reconciledAs = incoming.reconciledAs ?? existing.reconciledAs;
+  return {
+    label: "refused", parent: existing.parent, entry: existing.entry,
+    hostHead: reason !== undefined && incoming.historicalAuthorityReason === undefined ? existing.hostHead : incoming.hostHead,
+    ...(reason !== undefined ? { historicalAuthorityReason: reason } : {}),
+    ...(reconciledAs !== undefined ? { reconciledAs } : {}),
+    ...(descendants.length > 0 ? { descendants } : {}),
+    ...(copies.length > 0 ? { copies } : {}),
+  };
+}
+
 export interface StoredRefused {
   label: "refused";
   /** The checkpoint it was signed against. */
@@ -49,8 +69,17 @@ export interface StoredRefused {
   entry: string;
   /** The host's head when it refused. */
   hostHead: string;
+  /** Historical-authority refusal; omitted for legacy and stale-parent records. */
+  historicalAuthorityReason?: string;
   /** The accepted candidate that carried its change, once reconciled (P6.8). The refused entry is kept either way. */
   reconciledAs?: string;
+  /**
+   * D25: for an entry that was already committed when the host refused it, the exact lines of the
+   * entries committed after it, kept here with it, blocked by the refusal, never history.
+   */
+  descendants?: string[];
+  /** D25: other exact signed lines of the same version (a re-signed copy), kept beside `entry`. */
+  copies?: string[];
 }
 
 /** A signed candidate sent, or about to be sent, to a shared host and not yet answered (P6.4). */
@@ -123,8 +152,12 @@ export interface OriginalsStore {
   /** Keep a valid branch of an Original that diverges from its committed log. */
   putBranch(did: string, log: string): Promise<void>;
   getBranches(did: string): Promise<string[]>;
-  /** Keep a refused candidate (P6.8). Idempotent by its versionId. */
-  /** Keep a refused candidate. Storing it again with the same entry updates its label; the entry itself never changes. */
+  /**
+   * Keep a refused candidate (P6.8), one record per versionId. A later write for the same versionId
+   * merges into the record (`mergeRefused`): the first entry stays, other signed copies, descendants
+   * and labels are added, a historical-authority reason is never removed and nothing is lost,
+   * whatever order the writes arrive in (D25).
+   */
   putRefused(did: string, refused: StoredRefused): Promise<void>;
   getRefused(did: string): Promise<StoredRefused[]>;
   /** Forget a refused candidate, when its signer abandons it. Reconciling never drops it (P6.8). */
@@ -282,7 +315,7 @@ export class MemoryStore implements OriginalsStore {
     const id = refusedVersionId(refused);
     const at = known.findIndex((r) => refusedVersionId(r) === id);
     if (at < 0) this.refused.set(did, [...known, { ...refused }]);
-    else if (known[at].entry === refused.entry) this.refused.set(did, known.map((r, k) => (k === at ? { ...refused } : r)));
+    else this.refused.set(did, known.map((r, k) => (k === at ? mergeRefused(r, refused) : r)));
     return Promise.resolve();
   }
 
