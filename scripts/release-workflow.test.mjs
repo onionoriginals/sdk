@@ -68,3 +68,26 @@ test('publish refuses to run before a human confirms npm trusted publishing is r
   assert.match(publishSteps[gate], /if: vars\.NPM_TRUSTED_PUBLISHING_READY != 'true'/);
   assert.match(publishSteps[gate], /exit 1/);
 });
+
+test('check-publish decides with scripts/check-publish.mjs, which covers every public package', () => {
+  const checkSteps = steps(jobs['check-publish']);
+  const decide = checkSteps.find((step) => step.includes('id: check'));
+  assert.ok(decide, 'check-publish must have the step whose output decides publishing');
+  assert.match(decide, /run: node scripts\/check-publish\.mjs/);
+  // No inline package list: the script derives all five public packages from the workspace.
+  assert.doesNotMatch(jobs['check-publish'], /for dir in packages\//);
+});
+
+test('publish verifies the packed manifests after the build and before Changesets publishes', () => {
+  const publishSteps = steps(jobs.publish);
+  const build = publishSteps.findIndex((step) => /run: bun run build/.test(step));
+  const guard = publishSteps.findIndex((step) => step.includes('run: node scripts/check-packed-manifests.mjs'));
+  const publish = publishSteps.findIndex((step) => step.includes('uses: changesets/action@v2'));
+  assert.ok(build >= 0 && guard >= 0 && publish >= 0, 'build, guard and publish steps must all exist');
+  assert.ok(build < guard && guard < publish, 'the packed-manifest guard runs after the build and before publishing');
+});
+
+test('the publish gate names all five packages that need a trusted publisher', () => {
+  const gate = steps(jobs.publish).find((step) => step.includes('vars.NPM_TRUSTED_PUBLISHING_READY'));
+  for (const name of ['@originals/vh', '@originals/tsp', '@originals/sdk', '@originals/auth', '@originals/host']) assert.ok(gate.includes(name), name);
+});

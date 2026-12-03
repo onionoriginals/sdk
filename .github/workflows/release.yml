@@ -102,32 +102,12 @@ jobs:
         with:
           node-version: "20.10.0"
 
+      # Every public workspace package (vh, tsp, sdk, auth, host), decided one by one with a
+      # read-only `npm view`. A registry error is a failure, never "unpublished"; when some are out
+      # and others pending, the publish job resumes the partial release.
       - name: Compare local versions against the registry
         id: check
-        run: |
-          should=false
-          for dir in packages/vh packages/sdk packages/auth; do
-            name=$(node -p "require('./$dir/package.json').name")
-            ver=$(node -p "require('./$dir/package.json').version")
-            set +e
-            out=$(npm view "$name@$ver" version 2>err.txt)
-            code=$?
-            set -e
-            if [ "$out" = "$ver" ]; then
-              echo "$name@$ver already on registry — skip"
-            elif [ "$code" -ne 0 ] && grep -qiE "E404|code E404|not found|is not in this registry" err.txt; then
-              # Genuine "version does not exist yet" → a real pending release.
-              echo "$name@$ver NOT on registry — publish needed"
-              should=true
-            else
-              # Any other non-zero (network/registry/DNS/rate-limit) must NOT be
-              # mistaken for "unpublished" — fail loudly rather than over-publish.
-              echo "npm view failed for $name@$ver (exit $code) — treating as an error, not a release:"
-              cat err.txt
-              exit 1
-            fi
-          done
-          echo "should=$should" >> "$GITHUB_OUTPUT"
+        run: node scripts/check-publish.mjs
 
   # Publish. Runs only for a genuine pending release (Version PR merged and a
   # version is not yet on npm).
@@ -146,18 +126,19 @@ jobs:
       # This publish job has no token fallback (see the OIDC step below) — it
       # authenticates purely via npm trusted publishing, which requires a
       # trusted publisher registered on npmjs.com for EACH of @originals/vh,
-      # @originals/sdk, and @originals/auth. There is no read-only API to
+      # @originals/tsp, @originals/sdk, @originals/auth and @originals/host.
+      # There is no read-only API to
       # confirm that registration from CI (npm whoami cannot validate OIDC
       # trust; the exchange only happens during an actual publish attempt),
       # so this is a human-affirmed gate instead: a repo variable that stays
-      # unset until someone has completed and verified all three
+      # unset until someone has completed and verified all five
       # registrations, so a Version PR merge before that's done fails loudly
       # here instead of reaching npm partially unauthenticated. See
       # "Trusted publisher setup" in docs/NPM_TRUSTED_PUBLISHING.md.
       - name: Confirm npm trusted publishing is registered for all packages
         if: vars.NPM_TRUSTED_PUBLISHING_READY != 'true'
         run: |
-          echo "::error title=OIDC trusted publishing not confirmed ready::The NPM_TRUSTED_PUBLISHING_READY repository variable is not 'true'. Register a GitHub Actions trusted publisher on npmjs.com for @originals/vh, @originals/sdk, and @originals/auth (org onionoriginals, repo sdk, workflow release.yml, no Environment; see docs/NPM_TRUSTED_PUBLISHING.md), then run: gh variable set NPM_TRUSTED_PUBLISHING_READY --repo onionoriginals/sdk --body true. Stopping before an unauthenticated publish attempt."
+          echo "::error title=OIDC trusted publishing not confirmed ready::The NPM_TRUSTED_PUBLISHING_READY repository variable is not 'true'. Register a GitHub Actions trusted publisher on npmjs.com for @originals/vh, @originals/tsp, @originals/sdk, @originals/auth and @originals/host (org onionoriginals, repo sdk, workflow release.yml, no Environment; see docs/NPM_TRUSTED_PUBLISHING.md), then run: gh variable set NPM_TRUSTED_PUBLISHING_READY --repo onionoriginals/sdk --body true. Stopping before an unauthenticated publish attempt."
           exit 1
 
       - name: Checkout
@@ -197,6 +178,11 @@ jobs:
       - name: Verify browser-facing entry points have no eager Node builtins
         run: node scripts/check-browser-safety.mjs
 
+      # Changesets publishes with npm, which does not rewrite workspace: specs: never publish a
+      # tarball whose manifest npm consumers cannot install, or that lacks LICENSE or public access.
+      - name: Verify packed manifests are installable
+        run: node scripts/check-packed-manifests.mjs
+
       # Keep the Node 20 consumer gates above, then use the runtime required by
       # Changesets CLI v3 and by npm's OIDC trusted publishing (npm >= 11.5.1,
       # per npm's documented minimum of Node 22.14.0; we use 24).
@@ -224,7 +210,7 @@ jobs:
       # generated automatically for a public repo under trusted publishing —
       # `NPM_CONFIG_PROVENANCE` is not needed and would be redundant.
       #
-      # All three packages (vh, sdk, auth) need their own trusted publisher
+      # All five packages (vh, tsp, sdk, auth, host) need their own trusted publisher
       # registered before this can succeed; if only some are registered,
       # `changeset publish` can publish those and fail on the rest. That is
       # recoverable, not corrupting: finish registering the remaining
