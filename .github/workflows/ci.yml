@@ -69,7 +69,7 @@ jobs:
         run: bun run test
 
       - name: Release workflow contract
-        run: node --test scripts/release-workflow.test.mjs scripts/sync-release-lockfile.test.mjs
+        run: node --test scripts/release-workflow.test.mjs scripts/sync-release-lockfile.test.mjs scripts/check-packed-manifests.test.mjs scripts/check-publish.test.mjs scripts/changeset-publish-retry.test.mjs
 
   coverage:
     name: Coverage meets thresholds
@@ -119,6 +119,11 @@ jobs:
         run: |
           node --test scripts/verify-esm.test.mjs
           node scripts/verify-esm.mjs
+
+      # The tarballs npm would publish: no workspace:/link:/file: specs, internal ranges satisfied
+      # by the workspace versions, LICENSE present, publishConfig.access public.
+      - name: Verify packed manifests are installable
+        run: node scripts/check-packed-manifests.mjs
 
       - name: Verify SDK public types match the Originals root API
         working-directory: packages/sdk

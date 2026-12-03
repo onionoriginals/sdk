@@ -14,8 +14,8 @@ credential.
 
 Trusted publishing requires a publisher registered on npmjs.com for **each**
 published package — this is npm account configuration, not something a
-workflow change can do. For every package (`@originals/vh`, `@originals/sdk`,
-`@originals/auth`):
+workflow change can do. For every public package (`@originals/vh`,
+`@originals/tsp`, `@originals/sdk`, `@originals/auth`, `@originals/host`):
 
 1. Sign into npmjs.com, open the package's Settings, and add a GitHub Actions
    trusted publisher.
@@ -28,7 +28,7 @@ workflow change can do. For every package (`@originals/vh`, `@originals/sdk`,
    configurations to stage-only; explicitly enable direct `npm publish` as
    well, since this workflow calls `changeset publish` directly.
 4. This is an npm account action: it needs an interactive session with 2FA.
-5. Once all three are registered and verified, open the gate in `release.yml`
+5. Once all five are registered and verified, open the gate in `release.yml`
    by setting the non-secret repository variable it checks before publishing:
 
    ```sh
@@ -43,7 +43,7 @@ workflow change can do. For every package (`@originals/vh`, `@originals/sdk`,
 
 Until every package has a trusted publisher configured **and**
 `NPM_TRUSTED_PUBLISHING_READY` is set, `release.yml`'s `publish` job refuses to
-run at all. **Configure and confirm all three before merging a Version
+run at all. **Configure and confirm all five before merging a Version
 Packages PR** — once the gate is open, `changeset publish` publishes all
 pending packages in one run, and if any package's registration was missed or
 misconfigured despite the gate, it can publish the others before failing on
@@ -56,6 +56,33 @@ is idempotent: it skips any package/version already on the registry and
 publishes only what is still missing, so a retry after completing
 registration cannot double-publish or corrupt the partially-released
 version set. Nothing needs to be rolled back.
+
+`check-publish` (`scripts/check-publish.mjs`) decides per package, for every
+public workspace package: one already on npm is skipped, one npm reports as
+not found is pending, and any other registry answer fails the job rather than
+counting as unpublished. When some packages are out and others pending it logs
+`partial release: resuming` with both lists. `changeset publish` publishes in
+dependency order and stops after a failed chunk, so a retry publishes only the
+missing packages and their dependents, never one twice
+(`scripts/changeset-publish-retry.test.mjs` exercises this against a stub
+registry).
+
+`@originals/tsp` has never been published and `@originals/host` has not been
+published through trusted publishing: both need their npm-side setup (creating
+the package's first version and registering its trusted publisher) before the
+gate is opened for a release that includes them.
+
+## Packed manifests
+
+Changesets publishes with npm, and npm does not rewrite `workspace:` specs, so
+internal dependencies use ordinary semver ranges (for example
+`"@originals/tsp": "^0.1.0"`), which Bun still links to the local workspace and
+`changeset version` keeps in step. `scripts/check-packed-manifests.mjs` packs
+every public package with `npm pack` and fails if a tarball's manifest has a
+`workspace:`, `link:`, `file:`, `portal:` or `catalog:` spec, an internal range
+its workspace version does not satisfy, no LICENSE, or no
+`publishConfig.access: public`. CI runs it after the build, and the `publish`
+job runs it before `changeset publish`.
 
 ## No stored npm token
 

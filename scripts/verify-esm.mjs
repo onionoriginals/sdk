@@ -37,6 +37,9 @@ const packages = [
   { name: '@originals/sdk', dir: 'packages/sdk' },
   { name: '@originals/auth', dir: 'packages/auth' },
   { name: '@originals/code', dir: 'packages/code' },
+  { name: '@originals/tsp', dir: 'packages/tsp' },
+  // @originals/host is not listed: it is a Bun server package (dist imports the `bun` runtime
+  // module), so it does not import under Node by design.
 ];
 
 function walkFiles(dir) {
