@@ -2441,7 +2441,8 @@ export class OriginalsSDK {
     await this.notRefusedCopy(did, candidate);
     await this.notPinnedToWithheld(candidate);
     const stored = await this.stored(did);
-    const committed = lines(stored).includes(candidate.line);
+    // Any encoding of these signed bytes in local history is this entry (P14.2): retried byte-identical (P6.7).
+    const committed = lines(stored).map(canonicalLine).includes(canonicalLine(candidate.line));
     if (!committed && headOf(stored) !== candidate.parent) throw staleHead(did, candidate.parent, headOf(stored));
     // A shared host serves what it accepts (P6.7): nothing it could not serve is sent (P8.5, P14.13).
     assertHostable(committed ? stored : `${stored.trimEnd()}\n${candidate.line}`, this.options.hostedResourceLimit);
@@ -2529,6 +2530,11 @@ export class OriginalsSDK {
         return done({ status: "historical-authority", hostHead, reason: answer.reason, refused: await this.hydrateRefused(did, kept) });
       }
       // Already local history: retain that branch, not a refused copy of history (P6.6).
+      // This very entry, in any encoding, is local history: the committed-entry path, never a refused copy.
+      if (!historical && lines(await this.stored(did)).map(canonicalLine).includes(canonicalLine(candidate.line))) {
+        await this.clearPending(did, candidate.line);
+        sdkError("fork", "HOST_DIVERGES", `${candidate.versionId} is committed locally but not accepted at the host's head ${hostHead}; sync keeps the host's branch beside local history (P6.6)`, { hostHead });
+      }
       if (sameVersion && !historical) {
         // Another copy of a version already refused: this copy's bytes are kept beside the record (D25).
         if (candidate.line !== sameVersion.entry && !(sameVersion.copies ?? []).includes(candidate.line)) {
@@ -2567,6 +2573,8 @@ export class OriginalsSDK {
     if (answer.checkpoint !== candidate.versionId) {
       sdkError("invalid-evidence", "HOST_ANSWER_INVALID", `the host answered for ${answer.checkpoint}, not ${candidate.versionId}`);
     }
+    // These exact bytes refused meanwhile by another host's answer: the refusal stands (P6.8).
+    await this.notRefusedCopy(did, candidate);
     const log = committed ? undefined : await this.commitCandidateLocked(candidate);
     await this.clearPending(did, candidate.line);
     const status = answer.status, hostHead = answer.head;
@@ -2576,6 +2584,7 @@ export class OriginalsSDK {
       await this.exclusive(did, async () => {
         await this.notRefused(did, candidate.versionId);
         await this.notRefused(did, original.checkpoint);
+        await this.notRefusedCopy(did, candidate);
         await this.noWithheldPins((await this.store.get(did))?.log ?? "");
       });
       return { status, checkpoint: candidate.versionId, hostHead, behind: hostHead !== candidate.versionId, original };

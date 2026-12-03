@@ -689,4 +689,16 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     await rejects(decide(a, { status: "stale-parent", head: "9-elsewhere" }), "fork", "HOST_DIVERGES");
     expect(await env.b.refused(env.did)).toHaveLength(0);
   });
+
+  test("review: an acceptance of a copy already refused by another host is never reported as accepted (P6.8)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, two hosts", author: env.author }), env.signer);
+    const bLine = a.line.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    const b = { ...a, line: bLine, entry: parseJson(bLine) as never };
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<unknown>> }).decideSubmission.bind(env.b);
+    // Copy A becomes local history; copy B is refused by one host and then acknowledged by another.
+    await (await decide(a, { status: "accepted", checkpoint: a.versionId, head: a.versionId }))();
+    await (await decide(b, { status: "stale-parent", head: a.versionId }))();
+    await rejects((async () => (await decide(b, { status: "accepted", checkpoint: a.versionId, head: a.versionId }))())(), "stale-parent", "CANDIDATE_REFUSED");
+  });
 });
