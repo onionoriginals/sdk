@@ -675,4 +675,18 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     }
     expect((await env.b.committedLog(env.did)).includes(bLine)).toBe(false);
   });
+
+  test("review: a stale-parent answer for an entry local history holds in another encoding is not recorded as a refused copy (P14.2, P6.8)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, encoded", author: env.author }), env.signer);
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<unknown>> }).decideSubmission.bind(env.b);
+    await (await decide(a, { status: "accepted", checkpoint: a.versionId, head: a.versionId }))();
+    const local = (await env.storeB.get(env.did))!.log;
+    expect(local.includes(a.line)).toBe(true);
+    const reencoded = local.replace(a.line, a.line.replace('"name":"Harbor, encoded"', '"name":"Harbor\\u002c encoded"'));
+    expect(reencoded).not.toBe(local);
+    await env.storeB.commit(env.did, { expectedHead: a.versionId, log: reencoded });
+    await rejects(decide(a, { status: "stale-parent", head: "9-elsewhere" }), "fork", "HOST_DIVERGES");
+    expect(await env.b.refused(env.did)).toHaveLength(0);
+  });
 });

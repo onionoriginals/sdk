@@ -2540,7 +2540,8 @@ export class OriginalsSDK {
       }
       // Another signed copy of this version is local history, not these bytes: this copy is kept,
       // labelled refused, beside it, and the answer is reported as the stale-parent it is (P6.8, D25).
-      if (committed && !historical && !lines(await this.stored(did)).includes(candidate.line)) {
+      // Compared in canonical form: any encoding of these signed bytes already in local history is this entry (P14.2).
+      if (committed && !historical && !lines(await this.stored(did)).map(canonicalLine).includes(canonicalLine(candidate.line))) {
         await this.store.putRefused(did, record);
         await this.clearPending(did, candidate.line);
         const kept = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId)!;
