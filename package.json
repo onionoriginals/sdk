@@ -60,7 +60,8 @@
     "shell-quote": "^1.11.0",
     "launch-editor": "^2.14.2",
     "undici": "^6.29.1",
-    "minimatch": "^11.0.5"
+    "minimatch": "^11.0.5",
+    "ws": "^8.23.0"
   },
   "engines": {
     "node": ">=20.10.0"
