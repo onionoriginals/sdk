@@ -105,11 +105,14 @@ export class SharedHost {
     if (isGenesis && entries.length) return { result: "stale-parent", head: headId! };
     if (!isGenesis && !entries.length) return { result: "rejected", rule: "P6.7", reason: "the host holds no log for this Original" };
 
+    const candidate = [...entries, entry];
     // The submission's signer histories are an overlay on the stored ones while it is judged; nothing
     // is written unless the entry is accepted, so a refused or stale submission leaves the store as it was.
+    // Only histories of DIDs the log names as author or editor are taken: any other identity a
+    // submission carries is never checked, so it is dropped and never stored.
+    const named = signerDids(candidate);
     const overlay = new Map<string, string>();
-    for (const i of s.identities) overlay.set(i.did, i.log);
-    const candidate = [...entries, entry];
+    for (const i of s.identities) if (named.has(i.did)) overlay.set(i.did, i.log);
     // A parent that is not the head: the entry does not chain onto the head, whatever else it is.
     if (!isGenesis && !chainsOnto(entries, entry)) return { result: "stale-parent", head: headId! };
 
@@ -129,8 +132,8 @@ export class SharedHost {
         return { result: "rejected", rule: "P7.20", reason: "only a current-key author entry may extend an entry that is neither current-key nor endorsed" };
       }
     }
-    // Durable before acknowledging (P6.7, P6.2): resource bytes first, then the signer histories the
-    // accepted entry was judged with, then the line. The line is the commit point, so a crash before it
+    // Durable before acknowledging (P6.7, P6.2): resource bytes first, then the signer histories of the
+    // DIDs the accepted log names, which it was judged with, then the line. The line is the commit point, so a crash before it
     // leaves at most bytes and verified histories, never an entry without them.
     for (const r of s.resources) {
       if (resourceDigest(r.bytes) !== r.digest) return { result: "rejected", rule: "P4.3", reason: `resource bytes do not match ${r.digest}` };
@@ -147,11 +150,7 @@ export class SharedHost {
    * host holds, with the submission's own (`overlay`) in place of the stored ones for the same DIDs.
    */
   private async check(s: Submission, entries: OgEntry[], text: string, overlay: ReadonlyMap<string, string>): Promise<Report> {
-    const dids = new Set<string>();
-    for (const e of entries) for (const k of ["author", "editor"] as const) {
-      const r = e.state[k];
-      if (isJsonObject(r) && typeof r.did === "string") dids.add(r.did);
-    }
+    const dids = signerDids(entries);
     const inputs: EvidenceSet["inputs"] = [{ kind: "log", source: "host", bytes: enc.encode(text) }];
     for (const did of dids) {
       const log = overlay.get(did) ?? (await this.store.getIdentity(did));
@@ -159,6 +158,16 @@ export class SharedHost {
     }
     return verifyOriginal({ original: s.original, inputs });
   }
+}
+
+/** The author and editor DIDs `entries` name: the signer histories a shared host judges them with. */
+function signerDids(entries: OgEntry[]): Set<string> {
+  const dids = new Set<string>();
+  for (const e of entries) for (const k of ["author", "editor"] as const) {
+    const r = e.state[k];
+    if (isJsonObject(r) && typeof r.did === "string") dids.add(r.did);
+  }
+  return dids;
 }
 
 function chainsOnto(entries: OgEntry[], entry: OgEntry): boolean {

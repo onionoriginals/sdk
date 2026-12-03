@@ -58,7 +58,7 @@ describe('originals-store', () => {
   test('unverified storage sidecars cannot invent a resource cover', () => {
     const store = createOriginalsStore({ dataDir: tmpDir() });
     const did = 'did:webvh:SCID:demo.example.com:studio:you:abc';
-    store.saveBytes('sub-1', 'demo.example.com/studio/o-AAAAAAAAAAAAAAAA/resources/fake', enc('not authenticated'), 'image/png');
+    store.saveBytes('sub-1', 'demo.example.com/studio/you/abc/resources/fake', enc('not authenticated'), 'image/png');
     store.recordOriginal('sub-1', { did, title: 'Piece', resourceHash: 'deadbeef', createdAt: '2026-07-21T00:00:00.000Z' });
     const [row] = store.list('sub-1');
     expect(row.resourceUrl).toBeUndefined();

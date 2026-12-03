@@ -46,7 +46,7 @@ describe('shared-host signer histories are stored only for an accepted entry (P6
     const prior = await store.getIdentity(w.author.did);
     await (w.author.handle as WebvhAuthor).rotate([{ fragment: 'key-2', signer: seeded(161) }]);
     const byEditor = await w.entry((s) => { s.asset.name = 'e'; }, { by: ed, editor: true, push: false });
-    const answer = await host.submit(submit(w, byEditor, { identities: [{ did: w.author.did, log: w.author.log() }] }));
+    const answer = await host.submit(submit(w, byEditor, { identities: [{ did: w.author.did, log: w.author.log() }, { did: ed.did, log: ed.log() }] }));
     expect(answer).toMatchObject({ result: 'rejected', rule: 'P7.20' });
     expect(await store.getIdentity(w.author.did)).toBe(prior);
     expect(puts).toEqual([]);
@@ -70,8 +70,23 @@ describe('shared-host signer histories are stored only for an accepted entry (P6
     const { w, store, puts, host } = await hosted();
     const ed = await webvhSigner();
     const g = await w.entry((s) => { s.asset.editors = [{ did: ed.did, name: true, metadata: false, resource: false }]; });
-    expect(await host.submit(submit(w, g, { identities: [{ did: ed.did, log: ed.log() }] }))).toMatchObject({ result: 'accepted' });
+    expect(await host.submit(submit(w, g))).toMatchObject({ result: 'accepted' });
+    const byEditor = await w.entry((s) => { s.asset.name = 'by the editor'; }, { by: ed, editor: true, push: false });
+    expect(await host.submit(submit(w, byEditor, { identities: [{ did: ed.did, log: ed.log() }] }))).toMatchObject({ result: 'accepted' });
     expect(await store.getIdentity(ed.did)).toBe(ed.log());
     expect(puts).toEqual([{ did: ed.did, log: ed.log() }]);
+  });
+
+  test('an accepted submission leaves an unreferenced identity it carried unstored', async () => {
+    const { w, store, puts, host } = await hosted();
+    const unrelated = (await webvhSigner()).did;
+    await store.putIdentity(unrelated, 'PRIOR\n');
+    const e = await w.entry((s) => { s.asset.name = 'renamed'; }, { push: false });
+    const answer = await host.submit(submit(w, e, { identities: [{ did: unrelated, log: 'GARBAGE\n' }, { did: w.author.did, log: w.author.log() }] }));
+    expect(answer).toMatchObject({ result: 'accepted' });
+    expect(await store.getIdentity(unrelated)).toBe('PRIOR\n');
+    expect(puts.some((p) => p.did === unrelated)).toBe(false);
+    // The author's history, which the entry names, is the one stored.
+    expect(puts).toEqual([{ did: w.author.did, log: w.author.log() }]);
   });
 });

@@ -148,7 +148,8 @@ describe('host rows (§6, §7, §9)', () => {
     await (w.author.handle as WebvhAuthor).rotate([{ fragment: 'key-2', signer: k2 }]);
     const identities = [{ did: w.author.did, log: w.author.log() }];
     const byEditor = await w.entry((s) => { s.asset.name = 'e'; }, { by: ed, editor: true, push: false });
-    expect(await host.submit({ ...submit(w, byEditor), identities })).toMatchObject({ result: 'rejected', rule: 'P7.20' });
+    // The editor's history is taken with an entry the editor signs (the grant names it, but does not sign with it).
+    expect(await host.submit({ ...submit(w, byEditor), identities: [...identities, { did: ed.did, log: ed.log() }] })).toMatchObject({ result: 'rejected', rule: 'P7.20' });
     const byAuthor = await w.entry((s) => { s.asset.name = 'a'; }, { ref: w.author.ref('key-2'), key: k2, push: false });
     expect(await host.submit({ ...submit(w, byAuthor), identities })).toMatchObject({ result: 'accepted' });
   });
