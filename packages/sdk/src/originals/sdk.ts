@@ -1953,11 +1953,31 @@ export class OriginalsSDK {
   private async noWithheldPins(log: string): Promise<void> {
     for (const line of lines(log)) {
       const parent = (JSON.parse(line) as { state?: { asset?: { parent?: { did?: unknown; versionId?: unknown } } } }).state?.asset?.parent;
-      if (typeof parent?.did === "string" && typeof parent.versionId === "string" && (await this.withheldVersions(parent.did)).has(parent.versionId)) {
-        sdkError("unauthorized-key", "PARENT_VERSION_REFUSED", `an entry pins ${parent.versionId} of ${parent.did}, which a shared host refused (P6.8, D25)`);
-      }
+      if (typeof parent?.did === "string" && typeof parent.versionId === "string") await this.noWithheldAncestry(parent.did, parent.versionId);
     }
   }
+
+  /**
+   * P5.24, D25: a pinned parent version, and every version its own entries pin in turn through the
+   * parent logs this store holds, is not one a refusal withholds.
+   */
+  private async noWithheldAncestry(did: string, versionId: string, seen = new Set<string>()): Promise<void> {
+    const key = `${did} ${versionId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    if ((await this.withheldVersions(did)).has(versionId)) {
+      sdkError("unauthorized-key", "PARENT_VERSION_REFUSED", `an entry pins ${versionId} of ${did}, which a shared host refused or blocked (P6.8, D25)`);
+    }
+    const held = (await this.store.get(did))?.log;
+    if (!held) return;
+    const all = lines(held);
+    const at = all.findIndex((line) => (JSON.parse(line) as { versionId?: unknown }).versionId === versionId);
+    for (const line of all.slice(0, at + 1)) {
+      const parent = (JSON.parse(line) as { state?: { asset?: { parent?: { did?: unknown; versionId?: unknown } } } }).state?.asset?.parent;
+      if (typeof parent?.did === "string" && typeof parent.versionId === "string") await this.noWithheldAncestry(parent.did, parent.versionId, seen);
+    }
+  }
+
 
   /** D25: no bundled parent log holds a refused entry or pins a refused version. */
   private async noWithheldParents(parents: ReadonlyArray<{ did: string; log: string }>): Promise<void> {
@@ -2276,12 +2296,9 @@ export class OriginalsSDK {
 
   /** P5.24, D25: an entry pinning a parent version that a refusal withholds is never sent or committed. */
   private async notPinnedToWithheld(candidate: SignedCandidate): Promise<void> {
-    const parent = (candidate.entry.state as unknown as { asset?: { parent?: { did?: unknown; versionId?: unknown } } }).asset?.parent;
-    if (typeof parent?.did !== "string" || typeof parent.versionId !== "string") return;
-    if ((await this.withheldVersions(parent.did)).has(parent.versionId)) {
-      sdkError("unauthorized-key", "PARENT_VERSION_REFUSED", `${candidate.versionId} pins ${parent.versionId} of ${parent.did}, which a shared host refused (P6.8, D25)`);
-    }
+    await this.noWithheldPins(candidate.line);
   }
+
 
   private async commitCandidateLocked(candidate: SignedCandidate): Promise<string> {
     uncheckedNotKept(candidate, "committed");
@@ -3080,6 +3097,14 @@ export class OriginalsSDK {
     options = optionsObject(options, ["checkpoint", "bitcoin", "disclosed"], "carry options");
     const { entries, version } = await this.carriedCheckpoint(did, options);
     const bytes = await writeCarriedFile(version, entries, { disclosed: options.disclosed });
+    // D25: refused while this was written (another call's answer meanwhile): never exported.
+    await this.exclusive(did, async () => {
+      const withheld = await this.withheldVersions(did);
+      if (entries.some((e) => withheld.has(e.versionId))) {
+        sdkError("incomplete-evidence", "CHECKPOINT_NOT_FOUND", `a shared host refused an entry of ${did} in this checkpoint (P6.8, D25)`);
+      }
+      await this.noWithheldPins(serializeLog(entries));
+    });
     const disclosure = carriedDisclosure(entries);
     return { kind: "carried-file", bytes, original: disclosure.original, checkpoint: disclosure.checkpoint, mediaType: disclosure.mediaType, carrier: disclosure.carrier, disclosure };
   }
