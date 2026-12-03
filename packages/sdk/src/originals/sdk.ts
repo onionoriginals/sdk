@@ -2461,7 +2461,8 @@ export class OriginalsSDK {
   private async decideSubmission(candidate: SignedCandidate, answer: HostAnswer): Promise<() => Promise<SubmitResult>> {
     const done = (result: SubmitResult) => () => Promise.resolve(result);
     const did = candidate.original;
-    const committed = lines(await this.stored(did)).includes(candidate.line);
+    // Committed if any signed copy of this version is on the main line, not only these exact bytes (D25).
+    const committed = versionIds(await this.stored(did)).includes(candidate.versionId);
     if (answer.status === "stale-parent" || answer.status === "historical-authority") {
       const historical = answer.status === "historical-authority";
       const hostHead = answer.head ?? candidate.parent;
@@ -2507,14 +2508,25 @@ export class OriginalsSDK {
         return done({ status: "historical-authority", hostHead, reason: answer.reason, refused: await this.hydrateRefused(did, kept) });
       }
       // Already local history: retain that branch, not a refused copy of history (P6.6).
+      if (sameVersion && !historical) {
+        // Another copy of a version already refused: this copy's bytes are kept beside the record (D25).
+        if (candidate.line !== sameVersion.entry && !(sameVersion.copies ?? []).includes(candidate.line)) {
+          await this.store.putRefused(did, { ...sameVersion, copies: [...(sameVersion.copies ?? []), candidate.line] });
+        }
+        await this.clearPending(did, candidate.line);
+        const kept = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId)!;
+        return done({ status: "stale-parent", hostHead, refused: await this.hydrateRefused(did, kept) });
+      }
       if (committed) {
         await this.clearPending(did, candidate.line);
         sdkError("fork", "HOST_DIVERGES", `${candidate.versionId} is committed locally but not accepted at the host's head ${hostHead}; sync keeps the host's branch beside local history (P6.6)`, { hostHead });
       }
       // Persist the irreversible decision first. If deleting pending fails, pending() suppresses this same entry.
       await this.store.putRefused(did, record);
+      if (historical) await this.settleRefused(did);
       await this.clearPending(did, candidate.line);
-      const refused = await this.hydrateRefused(did, record);
+      const settled = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId) ?? record;
+      const refused = await this.hydrateRefused(did, settled);
       return done(historical
         ? { status: "historical-authority", hostHead, reason: answer.reason, refused }
         : { status: "stale-parent", hostHead, refused });
@@ -2642,8 +2654,11 @@ export class OriginalsSDK {
     const result = await this.submit(await this.sign(draft, signers as OriginalsSigner), input.host);
     // The refused candidate stays, labelled with what carried its change (P6.8).
     if ((result.status === "accepted" || result.status === "already-accepted") && kept) {
-      const record = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === kept.versionId);
-      if (record) await this.store.putRefused(did, { ...record, reconciledAs: draft.entry.versionId });
+      await this.exclusive(did, async () => {
+        // Read and written under the lock, so a copy recorded meanwhile is never overwritten (D25).
+        const record = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === kept.versionId);
+        if (record) await this.store.putRefused(did, { ...record, reconciledAs: draft.entry.versionId });
+      });
     }
     return result;
   }
