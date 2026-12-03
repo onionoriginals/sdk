@@ -17,10 +17,10 @@ function hostedPath(dataDir: string, key: string): string {
 describe('originals-store', () => {
   test('saveBytes → serve roundtrip at the resolver URL', () => {
     const store = createOriginalsStore({ dataDir: tmpDir() });
-    const key = 'demo.example.com/studio/you/abc/did.jsonl';
+    const key = 'demo.example.com/studio/o-AAAAAAAAAAAAAAAA/did.jsonl';
     store.saveBytes('sub-1', key, enc('{"v":1}\n{"v":2}'), 'application/jsonl');
 
-    const url = new URL('http://demo.example.com/studio/you/abc/did.jsonl');
+    const url = new URL('http://demo.example.com/studio/o-AAAAAAAAAAAAAAAA/did.jsonl');
     const served = store.serve(url);
     expect(served).not.toBeNull();
     expect(served!.status).toBe(200);
@@ -39,20 +39,20 @@ describe('originals-store', () => {
   test('serve returns null (no EISDIR) when the key resolves to a directory, e.g. "/"', () => {
     const store = createOriginalsStore({ dataDir: tmpDir() });
     // Host something so `hosted/demo.example.com/...` (and its parent dir) exist.
-    store.saveBytes('sub-1', 'demo.example.com/studio/you/abc/did.jsonl', enc('{}'), 'application/jsonl');
+    store.saveBytes('sub-1', 'demo.example.com/studio/o-AAAAAAAAAAAAAAAA/did.jsonl', enc('{}'), 'application/jsonl');
     // Pathname '/' → key 'demo.example.com/' → resolves to the host DIRECTORY.
     // Must be a clean miss (falls through to the SPA), never a readFileSync crash.
     expect(store.serve(new URL('http://demo.example.com/'))).toBeNull();
     // An intermediate directory in the hosted tree is likewise a miss.
-    expect(store.serve(new URL('http://demo.example.com/studio/you/abc'))).toBeNull();
+    expect(store.serve(new URL('http://demo.example.com/studio/o-AAAAAAAAAAAAAAAA'))).toBeNull();
   });
 
   test('read returns 404 (no EISDIR) for a key that maps to a directory', () => {
     const store = createOriginalsStore({ dataDir: tmpDir() });
-    store.saveBytes('sub-1', 'demo.example.com/studio/you/abc/did.jsonl', enc('{}'), 'application/jsonl');
+    store.saveBytes('sub-1', 'demo.example.com/studio/o-AAAAAAAAAAAAAAAA/did.jsonl', enc('{}'), 'application/jsonl');
     // A bare-directory key is a 404 — the user index never records it, and the
     // fs guard would also reject it as a non-file — so read never EISDIRs.
-    expect(store.read('sub-1', 'demo.example.com/studio/you/abc').status).toBe(404);
+    expect(store.read('sub-1', 'demo.example.com/studio/o-AAAAAAAAAAAAAAAA').status).toBe(404);
   });
 
   test('unverified storage sidecars cannot invent a resource cover', () => {
@@ -78,13 +78,13 @@ describe('originals-store', () => {
   test('durability across a re-open on the same dir', () => {
     const dir = tmpDir();
     const a = createOriginalsStore({ dataDir: dir });
-    a.saveBytes('sub-1', 'demo.example.com/studio/you/abc/did.jsonl', enc('LOG'), 'application/jsonl');
+    a.saveBytes('sub-1', 'demo.example.com/studio/o-AAAAAAAAAAAAAAAA/did.jsonl', enc('LOG'), 'application/jsonl');
     a.recordOriginal('sub-1', { did: 'did:webvh:S:demo.example.com:studio:you:abc', title: 'T', resourceHash: 'h', createdAt: 'now' });
 
     // A brand-new store on the same dir sees the persisted data.
     const b = createOriginalsStore({ dataDir: dir });
     expect(b.list('sub-1').length).toBe(1);
-    const served = b.serve(new URL('http://demo.example.com/studio/you/abc/did.jsonl'));
+    const served = b.serve(new URL('http://demo.example.com/studio/o-AAAAAAAAAAAAAAAA/did.jsonl'));
     expect(served).not.toBeNull();
   });
 
@@ -123,13 +123,13 @@ describe('originals-store', () => {
 
   test('first-writer-wins: another user cannot overwrite an object, the owner can', () => {
     const store = createOriginalsStore({ dataDir: tmpDir() });
-    const key = 'demo.example.com/user-sub-1/abc/did.jsonl';
+    const key = 'demo.example.com/user-sub-1/o-AAAAAAAAAAAAAAAA/did.jsonl';
     store.saveBytes('sub-1', key, enc('A'), 'application/jsonl');
     expect(() => store.saveBytes('sub-2', key, enc('B'), 'application/jsonl')).toThrow('FORBIDDEN');
     // The owner may still re-write their own object.
     expect(() => store.saveBytes('sub-1', key, enc('A2'), 'application/jsonl')).not.toThrow();
     // sub-1's bytes stand; sub-2 never clobbered them.
-    expect(store.serve(new URL('http://demo.example.com/user-sub-1/abc/did.jsonl'))!.status).toBe(200);
+    expect(store.serve(new URL('http://demo.example.com/user-sub-1/o-AAAAAAAAAAAAAAAA/did.jsonl'))!.status).toBe(200);
   });
 
   test('orphaned bytes with no owner marker fail closed for every caller, including the original writer', () => {
@@ -140,7 +140,7 @@ describe('originals-store', () => {
     // since there is no way to verify who that was once the marker is gone.
     const dataDir = tmpDir();
     const store = createOriginalsStore({ dataDir });
-    const key = 'demo.example.com/user-sub-1/abc/did.jsonl';
+    const key = 'demo.example.com/user-sub-1/o-AAAAAAAAAAAAAAAA/did.jsonl';
     const path = hostedPath(dataDir, key);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, 'orphaned bytes, no .owner sidecar');
@@ -161,7 +161,7 @@ describe('originals-store', () => {
     // ever land. The rightful owner must be able to resume; nobody else may.
     const dataDir = tmpDir();
     const store = createOriginalsStore({ dataDir });
-    const key = 'demo.example.com/user-sub-1/abc/did.jsonl';
+    const key = 'demo.example.com/user-sub-1/o-AAAAAAAAAAAAAAAA/did.jsonl';
     const path = hostedPath(dataDir, key);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path + '.owner', 'sub-1');
@@ -171,7 +171,7 @@ describe('originals-store', () => {
     expect(existsSync(path)).toBe(false); // still never written
 
     expect(() => store.saveBytes('sub-1', key, enc('resumed'), 'application/jsonl')).not.toThrow();
-    expect(store.serve(new URL('http://demo.example.com/user-sub-1/abc/did.jsonl'))!.status).toBe(200);
+    expect(store.serve(new URL('http://demo.example.com/user-sub-1/o-AAAAAAAAAAAAAAAA/did.jsonl'))!.status).toBe(200);
   });
 
   test('the per-user index survives a stray leftover temp file from an interrupted write', () => {
@@ -191,7 +191,7 @@ describe('originals-store', () => {
 
   test('read: auth-scoped get by key returns the bytes with anti-XSS headers', () => {
     const store = createOriginalsStore({ dataDir: tmpDir() });
-    const key = 'demo.example.com/studio/you/abc/did.jsonl';
+    const key = 'demo.example.com/studio/o-AAAAAAAAAAAAAAAA/did.jsonl';
     store.saveBytes('sub-1', key, enc('{"v":1}'), 'application/jsonl');
     const res = store.read('sub-1', key);
     expect(res.status).toBe(200);
@@ -201,7 +201,7 @@ describe('originals-store', () => {
 
   test('read: 404 for a key the user never wrote (and never another user’s key)', () => {
     const store = createOriginalsStore({ dataDir: tmpDir() });
-    const key = 'demo.example.com/studio/you/abc/did.jsonl';
+    const key = 'demo.example.com/studio/o-AAAAAAAAAAAAAAAA/did.jsonl';
     store.saveBytes('sub-1', key, enc('{"v":1}'), 'application/jsonl');
     expect(store.read('sub-1', 'demo.example.com/nope/did.jsonl').status).toBe(404);
     // sub-2 wrote nothing → cannot read sub-1's key.
@@ -253,7 +253,7 @@ describe('originals-store', () => {
     // FORBIDDEN forever), so quota must be checked before the ownership
     // claim, not after.
     const store = createOriginalsStore({ dataDir: tmpDir(), maxTotalBytes: 8 });
-    const key = 'demo.example.com/uEiExample/resources/uJZtLeUr';
+    const key = 'demo.example.com/uEiExample/o-AAAAAAAAAAAAAAAA/did.jsonl';
     expect(() =>
       store.saveBytes('attacker', key, enc('this is longer than eight bytes'), 'application/jsonl')
     ).toThrow('STORE_FULL');

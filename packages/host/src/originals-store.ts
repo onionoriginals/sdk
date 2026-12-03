@@ -29,7 +29,7 @@ import {
 import { dirname, join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { untrustedHeaders } from './webvh-host.js';
-import { signedMediaType } from './hosted-layout.js';
+import { classifyHostedKey, signedMediaType } from './hosted-layout.js';
 
 /** Bitcoin inscription state carried on an Original once it migrates to did:btco. */
 export interface OriginalInscription {
@@ -116,7 +116,10 @@ export interface OriginalsStore {
     o: { did: string; title: string; resourceHash: string; createdAt: string } & OriginalInscription & OriginalAlias
   ): void;
   list(subOrgId: string): OriginalSummary[];
-  /** Private, account-owned evidence artifacts grouped by their hosted Original. */
+  /**
+   * The owner's own evidence files, grouped by their hosted Original: an owner-scoped listing. These are
+   * the files of the published evidence package, which serve() also publishes (P9.1).
+   */
   evidenceFiles?(subOrgId: string): Array<Map<string, Uint8Array>>;
   serve(url: URL): Response | null;
   /** Auth-scoped read by object key (adapter.get) — only keys this user wrote. */
@@ -408,6 +411,11 @@ export function createOriginalsStore(opts: {
   function serve(url: URL): Response | null {
     const key = `${url.host}${url.pathname}`;
     if (key.endsWith(CTYPE_SUFFIX) || key.endsWith(OWNER_SUFFIX)) return null; // never serve the sidecars
+    // Default deny: only a file of the published layout is served (an identity or alias log or
+    // witness, or a file of the evidence package unpacked under originals/: P9.1, P14.10, P14.11),
+    // under the namespace the key names. Anything else in the hosted tree is a miss; its owner still
+    // reads it through read() and evidenceFiles().
+    if (classifyHostedKey(key, key.split('/')[1] ?? '') === null) return null;
     let path: string;
     try {
       path = keyToPath(hostedDir, key);
