@@ -75,9 +75,12 @@ export class EsploraBackend implements ChainBackend {
   }
   txHex = (txid: string) => this.get(`/tx/${txid}/hex`).then((r) => r.text()).then((t) => t.trim());
   async txConfirmations(txid: string): Promise<number | null> {
-    const r = await this.fetcher(`${this.base}/tx/${txid}/status`);
+    // Not /tx/<txid>/status: mempool.space answers it 200 {"confirmed":false} for a txid it has never seen
+    // (mainnet, testnet4 and signet, checked 3 December 2026), which reads as "in the mempool", so broadcast
+    // would skip sending. /tx/<txid> is 404 for an unknown transaction and carries the same status.
+    const r = await this.fetcher(`${this.base}/tx/${txid}`);
     if (r.status === 404) return null;
-    const s = (await (await ok(r, "tx status")).json()) as { confirmed: boolean; block_height?: number };
+    const s = ((await (await ok(r, "tx")).json()) as { status: { confirmed: boolean; block_height?: number } }).status;
     if (!s.confirmed) return 0;
     return (await this.tip()).height - s.block_height! + 1;
   }

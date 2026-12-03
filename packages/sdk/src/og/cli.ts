@@ -5,7 +5,7 @@
  * without an explicit confirmation, and never prints the author's keys.
  *
  *   originals-og keygen --out <key file>
- *   originals-og anchor <author|prepare|fund|broadcast|verify|run> --state <dir> --key <key file> --network <mainnet|signet|testnet|regtest> [options]   (testnet is testnet4)
+ *   originals-og anchor <author|prepare|fund|broadcast|verify|run|sweep> --state <dir> --key <key file> --network <mainnet|signet|testnet|regtest> [options]   (testnet is testnet4)
  *   originals-og alias <inspect|unsigned|verify> --bundle <bundle.zip> [options]
  *   originals-og buyer --original <did:og> --sat <did:btco> --expected-outpoint <txid:vout> [--read-sats <comma list>] [--signer-logs <comma-separated paths>] [--json]
  *
@@ -33,6 +33,8 @@
  *   --min-confirmations <n>       confirmations of the final reveal verify waits for (default 6, so the publication
  *                                 history meets the transfer check's depth, P7.22; the sat transfer is not checked)
  *   --yes                         do not ask before signing (never used for mainnet by default)
+ *   --to <address> [--send]       sweep (recovery): send what the funding address holds to <address>; without
+ *                                 --send it only shows the transaction. Refused once a commit was sent.
  */
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -40,7 +42,7 @@ import { createInterface } from "node:readline/promises";
 import { parseBtco, presentationWarnings, type BitcoinNetwork, type BodyMode } from "@originals/vh/og";
 import { CoreRpcBackend, EsploraBackend, MEMPOOL_SPACE, ORD_EXPLORER, OrdExplorer, type ChainBackend } from "./chain.js";
 import { generateKeyFile } from "./keys.js";
-import { stepAdoptAuthor, stepAuthor, stepBroadcast, stepFund, stepPrepare, stepVerify, type Ctx } from "./anchor.js";
+import { stepAdoptAuthor, stepAuthor, stepBroadcast, stepFund, stepPrepare, stepSweep, stepVerify, type Ctx } from "./anchor.js";
 import { checkBuyer, type BuyerCheck } from "./buyer.js";
 import { aliasSigningRequest, bundleEvidence, checkBundleAlias, describeAliasCheck, inspectBundle } from "./alias.js";
 
@@ -101,7 +103,7 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "alias") return aliasCommand(step, flags);
   if (command === "buyer") return buyerCommand(flags);
   if (command !== "anchor" || !step) {
-    console.error("usage: originals-og keygen --out <file> | originals-og buyer --original <did:og> --sat <did:btco> --expected-outpoint <txid:vout> ... | originals-og anchor <author|prepare|fund|broadcast|verify|run> --state <dir> --key <file> --network <network> ... | originals-og alias <inspect|unsigned|verify> --bundle <zip> ...");
+    console.error("usage: originals-og keygen --out <file> | originals-og buyer --original <did:og> --sat <did:btco> --expected-outpoint <txid:vout> ... | originals-og anchor <author|prepare|fund|broadcast|verify|run|sweep> --state <dir> --key <file> --network <network> ... | originals-og alias <inspect|unsigned|verify> --bundle <zip> ...");
     return 2;
   }
   const network = need(flags, "network") as BitcoinNetwork;
@@ -143,6 +145,7 @@ export async function main(argv: string[]): Promise<number> {
     else if (step === "prepare") await prepare();
     else if (step === "fund") await stepFund(ctx, { yes: yes && network !== "mainnet" });
     else if (step === "broadcast") await stepBroadcast(ctx);
+    else if (step === "sweep") await stepSweep(ctx, { to: need(flags, "to"), feeRate: flags.has("fee-rate") ? Number(flags.get("fee-rate")) : undefined, send: flags.get("send") === true });
     else if (step === "verify") return (await stepVerify(ctx, verifyOpts())).passed ? 0 : 1;
     else if (step === "run") {
       await author();

@@ -582,6 +582,68 @@ describe('broadcast (P9.18, P9.6)', () => {
       }
     });
 
+    test('a rate that is not a positive finite number stops prepare, fund and broadcast (the cap never fails open)', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        for (const bad of [undefined, Number.NaN, Infinity, 0, -3, '7']) {
+          const chain = { ...chainWith(() => null, []), feeRate: async () => bad as unknown as number };
+          const sent: string[] = [];
+          await expect(stepBroadcast(capped(dir, keyFile, { ...chain, broadcast: async (h: string) => { sent.push(h); return ''; } }, []))).rejects.toThrow('fee rate is not a usable number');
+          expect(sent).toEqual([]);
+          const fresh = mkdtempSync(join(tmpdir(), 'og-rate-'));
+          try {
+            saveState(fresh, { version: 1, network: 'regtest', author: s.author });
+            // prepare refuses it even with no cap: an unusable estimate is never locked in.
+            await expect(stepPrepare(ctxOf(fresh, keyFile, chain, []), { file: s.original!.file, mediaType: 'text/markdown', body: 'full', holder: addr(2) })).rejects.toThrow('fee rate is not a usable number');
+            expect(loadState(fresh, 'regtest').reveal).toBeUndefined();
+          } finally {
+            rmSync(fresh, { recursive: true, force: true });
+          }
+        }
+        const noEntry = loadState(dir, 'regtest');
+        delete noEntry.anchoringEntry;
+        saveState(dir, noEntry);
+        await expect(stepFund(capped(dir, keyFile, { ...chainWith(() => null, []), feeRate: async () => Number.NaN }, []))).rejects.toThrow('fee rate is not a usable number');
+        expect(loadState(dir, 'regtest').anchoringEntry).toBeUndefined();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('a commit the network already holds is resent even above the cap, though the local send record was lost', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const first: string[] = [];
+        await stepBroadcast(capped(dir, keyFile, { ...chainWith(() => null, first), feeRate: async () => 3 }, []));
+        const s = loadState(dir, 'regtest');
+        delete s.broadcast;
+        saveState(dir, s);
+        let reads = 0;
+        const said: string[] = [];
+        await stepBroadcast(capped(dir, keyFile, { ...chainWith(() => 0, []), feeRate: async () => { reads++; return 50; } }, said));
+        expect(reads).toBe(0);
+        expect(loadState(dir, 'regtest').broadcast?.map((b) => b.status)).toEqual(s.signed!.txids.map(() => 'pending'));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('on mainnet, prepare refuses a holder that is not a taproot (bc1p) address, before anything is saved', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        saveState(dir, { version: 1, network: 'mainnet', author: s.author });
+        const pub = schnorr.getPublicKey(new Uint8Array(32).fill(7));
+        const segwit = btc.p2wpkh(new Uint8Array([2, ...pub]), btc.NETWORK).address!;
+        const ctx = { ...ctxOf(dir, keyFile, chainWith(() => null, []), []), network: 'mainnet' as const };
+        await expect(stepPrepare(ctx, { file: s.original!.file, mediaType: 'text/markdown', body: 'full', holder: segwit, feeRate: 2 })).rejects.toThrow('is not a taproot (bc1p…) address');
+        expect(loadState(dir, 'mainnet').reveal).toBeUndefined();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     test('without --max-fee-rate nothing changes (no extra rate read)', async () => {
       const { dir, keyFile } = await signedState();
       try {

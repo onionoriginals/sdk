@@ -1,6 +1,6 @@
 /** The ord explorer defaults point only at hosts that exist (2 December 2026), and a bot challenge is reported as one. */
 import { describe, expect, test } from 'bun:test';
-import { ORD_EXPLORER, OrdExplorer } from '../../../src/og/chain.js';
+import { EsploraBackend, ORD_EXPLORER, OrdExplorer } from '../../../src/og/chain.js';
 import { backendsFrom } from '../../../src/og/cli.js';
 
 describe('ord explorer defaults', () => {
@@ -20,5 +20,28 @@ describe('ord explorer defaults', () => {
     await expect(ord.height()).rejects.toThrow(/Cloudflare challenge .* pass --ord <url>/);
     const other = new OrdExplorer('https://x', (async () => new Response('nope', { status: 500 })) as unknown as typeof fetch);
     await expect(other.height()).rejects.toThrow('HTTP 500 nope');
+  });
+});
+
+describe('Esplora transaction status', () => {
+  // mempool.space, as observed 3 December 2026: /tx/<id>/status says {"confirmed":false} even for a txid it has
+  // never seen; /tx/<id> is 404 for it. Reading the former made broadcast think an unsent commit was pending.
+  const known = new Map<string, { confirmed: boolean; block_height?: number }>([['aa'.repeat(32), { confirmed: false }], ['bb'.repeat(32), { confirmed: true, block_height: 100 }]]);
+  const mempoolSpace = (async (url: string) => {
+    const path = new URL(url).pathname.replace(/^\/api/, '');
+    if (path === '/blocks/tip/height') return new Response('105');
+    if (path === '/block-height/105') return new Response('h');
+    const m = /^\/tx\/([0-9a-f]{64})(\/status)?$/.exec(path);
+    if (!m) return new Response('not found', { status: 404 });
+    const s = known.get(m[1]);
+    if (m[2]) return Response.json(s ?? { confirmed: false });
+    return s ? Response.json({ txid: m[1], status: s }) : new Response('Transaction not found', { status: 404 });
+  }) as unknown as typeof fetch;
+
+  test('an unknown txid is not seen (null), not "in the mempool"', async () => {
+    const e = new EsploraBackend('https://mempool.space/api', mempoolSpace);
+    expect(await e.txConfirmations('cc'.repeat(32))).toBeNull();
+    expect(await e.txConfirmations('aa'.repeat(32))).toBe(0);
+    expect(await e.txConfirmations('bb'.repeat(32))).toBe(6);
   });
 });
