@@ -1,5 +1,47 @@
 # @originals/sdk
 
+## 7.0.0
+
+### Major Changes
+
+- 82d9136: did:og on Bitcoin, following spec #102 (D24).
+
+  - **Holder output.** A sat read and a report's holder now carry the output as `{address, outpoint}`. When two reads at the evidence tip put a named did:btco author or editor sat in the same output as the anchoring sat, the report includes a `signer-sat-with-holder` diagnostic (P5.13). It fails neither check.
+  - **Earlier anchors.** An earlier anchoring publication of the same Original on another sat that cannot be decided now fails the transfer check. The default check is unchanged.
+  - **Buyers.** `@originals/vh/og` adds `verifyOriginalForBuyer` and buyer classification with a visit budget. `@originals/sdk/og` adds `checkBuyer` and `originals-og buyer`. When the budget runs out, the result is unavailable: there is no partial report and no new report status.
+  - **Writer.** Before broadcasting, `originals-og anchor` checks where the final transaction sends each did:btco signer's sat. If that routing can't be established, it stops. A known shared output needs a separate confirmation: the code printed with the warning, typed back. `--yes` and "yes" never give it. A commit that an earlier SDK version submitted is never continued by this version.
+
+  Changes existing callers may notice:
+
+  - `@originals/vh/og` types: `MergedSat.holder`, `SatRead.holder`, `PresentationWarning.missing` and `AnchoredEvaluator` have new shapes.
+  - `verifyOriginal` throws `BuyerVerificationUnavailableError` when the earlier claims supplied exceed the buyer classification budget.
+  - `@originals/sdk/og`: `OrdExplorer.output()` may return `inscriptions: null`. `readSatEvidence()` returns the new holder shape. `describeTransferCheck()` on a stored report that has a `bitcoin` section without `undecidedEarlierAnchors` (written before this version) says `unavailable` until the Original is verified again.
+
+### Minor Changes
+
+- d93e225: did:og: check a did:webvh alias for an existing Original from logs signed elsewhere (P3.6, P14.29).
+
+  `@originals/vh/og` adds `checkAliasUpdate`, `aliasCheckpoint` and `prepareAliasEntry`, and exports `gatherEvidence`. The check confirms four things: the signed entry extends the exact checkpoint, the existing author key signed it, it changes nothing but the alias list, and the alias's did:webvh log points back through `alsoKnownAs`. Anchored Originals are refused (P9.10). `@originals/sdk/og` adds `bundleEvidence`, `aliasSigningRequest`, `inspectBundle` and `checkBundleAlias`, plus `originals-og alias <inspect|unsigned|verify>`. None of these takes a key or signs anything, and a verified result is not a hosted alias.
+
+- b63e9a7: Report whether the selected did:og checkpoint is active or deactivated and display deactivation alongside the CLI transfer verdict (P7.18, P7.22).
+- 6524009: A first Original now needs nothing from `@originals/vh`: `createLocalAuthor` and `restoreLocalAuthor` make and restore an author DID on this device, `isVerified` gives the `originals verify` verdict, and `OriginalsError` and the report and author types are exported from `@originals/sdk`. The README has a tested quick start (create, edit, export, verify) and ORIGINALS.md has diagrams of the whole workflow. The landing app now uses the SDK's `createLocalAuthor`.
+- b56a9ef: TSP 1.0 direct mode for Multikey did:webvh handoff: new `@originals/tsp`, optional `tsp` transport on WebVH create/update, and opt-in host inbox POST routes. Published documents stay Multikey-only (no JsonWebKey2020 emission).
+
+### Patch Changes
+
+- 29b3f60: Lint with `@eslint/js` 10. Its recommended set adds `no-useless-assignment`
+  and `preserve-caught-error`: dead initial values before a `try` that assigns
+  on every path are removed, and errors rethrown from a `catch` now carry the
+  caught error as `cause`. Messages and error types are unchanged.
+- 36dbe70: Warn before anchoring when the body to be inscribed is an author's HTML or SVG preview, as well as when the full version is active content (P9.18, P9.30).
+- Updated dependencies [29b3f60]
+- Updated dependencies [82d9136]
+- Updated dependencies [d93e225]
+- Updated dependencies [b63e9a7]
+- Updated dependencies [b56a9ef]
+  - @originals/vh@0.6.0
+  - @originals/tsp@0.2.0
+
 ## 6.2.0
 
 ### Minor Changes
