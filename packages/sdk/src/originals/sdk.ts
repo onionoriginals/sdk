@@ -379,6 +379,8 @@ export interface RefusedCandidate {
   readonly blocked: string[];
   /** The exact signed lines of the `blocked` entries, in log order, for local recovery (D25). */
   readonly blockedLines: string[];
+  /** Other exact signed lines of this same version (a re-signed copy), for recovery (D25). */
+  readonly copies: string[];
 }
 
 export type SubmitResult =
@@ -1948,7 +1950,11 @@ export class OriginalsSDK {
       // moves, so a crash or power loss never loses them; it is not a fork branch (P6.6 is unchanged).
       const record = records.find((r) => refusedVersionId(r) === idOf(all[k]))!;
       const descendants = [...new Set([...(record.descendants ?? []), ...all.slice(k + 1)])];
-      if (descendants.length !== (record.descendants ?? []).length) await this.store.putRefused(did, { ...record, descendants });
+      // The main-line copy of the refused version is kept too when its signed bytes differ (D25).
+      const copies = [...new Set([...(record.copies ?? []), ...(all[k] !== record.entry ? [all[k]] : [])])];
+      if (descendants.length !== (record.descendants ?? []).length || copies.length !== (record.copies ?? []).length) {
+        await this.store.putRefused(did, { ...record, descendants, ...(copies.length > 0 ? { copies } : {}) });
+      }
       try {
         await this.store.commit(did, { expectedHead: headOf(log), log: serializeLines(all.slice(0, k)) });
         return;
@@ -2473,10 +2479,25 @@ export class OriginalsSDK {
       // answer, historical or stale-parent, so the descendants it holds are never lost.
       const earlier = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId);
       if (earlier?.historicalAuthorityReason !== undefined) {
+        // This copy's exact bytes are kept beside the record when they differ (D25).
+        if (candidate.line !== earlier.entry && !(earlier.copies ?? []).includes(candidate.line)) {
+          await this.store.putRefused(did, { ...earlier, copies: [...(earlier.copies ?? []), candidate.line] });
+        }
         await this.settleRefused(did);
         await this.clearPending(did, candidate.line);
         const kept = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId)!;
         return done({ status: "historical-authority", hostHead: kept.hostHead, reason: kept.historicalAuthorityReason!, refused: await this.hydrateRefused(did, kept) });
+      }
+      // Another signed copy of this version already refused as stale-parent: that record is upgraded in
+      // place (one record per version) and this copy's exact bytes are kept beside it; it then settles.
+      const sameVersion = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId);
+      if (sameVersion && historical) {
+        const copies = [...new Set([...(sameVersion.copies ?? []), ...(candidate.line !== sameVersion.entry ? [candidate.line] : [])])];
+        await this.store.putRefused(did, { ...sameVersion, hostHead, historicalAuthorityReason: answer.reason, ...(copies.length > 0 ? { copies } : {}) });
+        await this.settleRefused(did);
+        await this.clearPending(did, candidate.line);
+        const kept = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId)!;
+        return done({ status: "historical-authority", hostHead, reason: answer.reason, refused: await this.hydrateRefused(did, kept) });
       }
       if (committed && historical) {
         await this.store.putRefused(did, record);
@@ -2491,16 +2512,6 @@ export class OriginalsSDK {
         sdkError("fork", "HOST_DIVERGES", `${candidate.versionId} is committed locally but not accepted at the host's head ${hostHead}; sync keeps the host's branch beside local history (P6.6)`, { hostHead });
       }
       // Persist the irreversible decision first. If deleting pending fails, pending() suppresses this same entry.
-      // Another signed copy of this version already refused as stale-parent: that record is upgraded in
-      // place (the store keeps one record per version, with its exact bytes); a historical refusal stands.
-      const sameVersion = (await this.store.getRefused(did)).find((r) => refusedVersionId(r) === candidate.versionId);
-      if (sameVersion && historical) {
-        const upgraded: StoredRefused = { ...sameVersion, hostHead, historicalAuthorityReason: answer.reason };
-        await this.store.putRefused(did, upgraded);
-        await this.settleRefused(did);
-        await this.clearPending(did, candidate.line);
-        return done({ status: "historical-authority", hostHead, reason: answer.reason, refused: await this.hydrateRefused(did, upgraded) });
-      }
       await this.store.putRefused(did, record);
       await this.clearPending(did, candidate.line);
       const refused = await this.hydrateRefused(did, record);
@@ -2581,7 +2592,7 @@ export class OriginalsSDK {
     const summary = summarize(unsigned, previous);
     const draft: Draft = { kind: "draft", signed: false, original: did, parent: record.parent, entry: unsigned, summary, display: describeEntry(summary), bytes };
     const blocked = (record.descendants ?? []).map((line) => (JSON.parse(line) as { versionId: string }).versionId);
-    return { label: "refused", original: did, parent: record.parent, versionId: entry.versionId, entry, line: record.entry, draft, hostHead: record.hostHead, blocked, blockedLines: [...(record.descendants ?? [])],
+    return { label: "refused", original: did, parent: record.parent, versionId: entry.versionId, entry, line: record.entry, draft, hostHead: record.hostHead, blocked, blockedLines: [...(record.descendants ?? [])], copies: [...(record.copies ?? [])],
       ...(record.historicalAuthorityReason === undefined ? {} : { historicalAuthorityReason: record.historicalAuthorityReason }),
       ...(record.reconciledAs ? { reconciledAs: record.reconciledAs } : {}) };
   }

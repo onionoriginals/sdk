@@ -578,4 +578,17 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     expect(withheld.has(x.original.checkpoint)).toBe(true);
     expect(withheld.has(y.original.checkpoint)).toBe(true);
   });
+
+  test("review: two signed copies of one version: a historical refusal after a stale-parent one stands and keeps both copies' bytes (D25)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, copies", author: env.author }), env.signer);
+    const bLine = a.line.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    const b = { ...a, line: bLine, entry: parseJson(bLine) as never };
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<{ status: string }>> }).decideSubmission.bind(env.b);
+    expect((await (await decide(a, { status: "stale-parent", head: "2-elsewhere" }))()).status).toBe("stale-parent");
+    expect((await (await decide(b, { status: "historical-authority", head: env.parent, reason: "key-removed-since" }))()).status).toBe("historical-authority");
+    const [kept] = await env.b.refused(env.did);
+    expect(kept.historicalAuthorityReason).toBe("key-removed-since");
+    expect([kept.line, ...kept.copies].sort()).toEqual([a.line, bLine].sort());
+  });
 });

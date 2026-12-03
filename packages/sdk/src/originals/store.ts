@@ -57,6 +57,8 @@ export interface StoredRefused {
    * entries committed after it, kept here with it, blocked by the refusal, never history.
    */
   descendants?: string[];
+  /** D25: other exact signed lines of the same version (a re-signed copy), kept beside `entry`. */
+  copies?: string[];
 }
 
 /** A signed candidate sent, or about to be sent, to a shared host and not yet answered (P6.4). */

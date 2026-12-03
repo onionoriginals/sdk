@@ -18,6 +18,6 @@ Shared hosts and the SDK keep a historically authorized entry as refused, never 
 Changes existing callers may notice:
 
 - `HostAnswer` and `SubmitResult` each gain a `historical-authority` member.
-- `RefusedCandidate` gains required `line`, `blocked` and `blockedLines` members.
+- `RefusedCandidate` gains required `line`, `blocked`, `blockedLines` and `copies` members.
 - An HTTP 422 for historical authority now resolves as a result, where it used to throw `SubmitRefusedError`.
 - The host's refusal `reason` values change; the old value is in `reasonDetail`.
