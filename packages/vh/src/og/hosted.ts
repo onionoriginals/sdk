@@ -105,12 +105,15 @@ export class SharedHost {
     if (isGenesis && entries.length) return { result: "stale-parent", head: headId! };
     if (!isGenesis && !entries.length) return { result: "rejected", rule: "P6.7", reason: "the host holds no log for this Original" };
 
-    for (const i of s.identities) await this.store.putIdentity(i.did, i.log);
+    // The submission's signer histories are an overlay on the stored ones while it is judged; nothing
+    // is written unless the entry is accepted, so a refused or stale submission leaves the store as it was.
+    const overlay = new Map<string, string>();
+    for (const i of s.identities) overlay.set(i.did, i.log);
     const candidate = [...entries, entry];
     // A parent that is not the head: the entry does not chain onto the head, whatever else it is.
     if (!isGenesis && !chainsOnto(entries, entry)) return { result: "stale-parent", head: headId! };
 
-    const report = await this.check(s, candidate, log + s.entry);
+    const report = await this.check(s, candidate, log + s.entry, overlay);
     const label = report.entries?.find((e) => e.versionId === entry.versionId);
     if (!label || label.status !== "accepted") {
       return { result: "rejected", rule: label && "rule" in label ? label.rule : "P5.6", reason: label ? `the entry is ${label.status}` : "the entry does not verify against the head" };
@@ -119,25 +122,31 @@ export class SharedHost {
     const parentLabel = !isGenesis ? report.entries?.find((e) => e.versionId === headId) : undefined;
     if (parentLabel && parentLabel.status === "accepted" && parentLabel.authority !== "current-key") {
       // Its own endorsement by this entry does not count yet: judge it before the entry.
-      const without = await this.check(s, entries, log);
+      const without = await this.check(s, entries, log, overlay);
       const before = without.entries?.find((e) => e.versionId === headId);
       const unendorsed = before && before.status === "accepted" && before.authority !== "current-key" && !before.endorsed;
       if (unendorsed && ("editor" in entry.state || label.authority !== "current-key")) {
         return { result: "rejected", rule: "P7.20", reason: "only a current-key author entry may extend an entry that is neither current-key nor endorsed" };
       }
     }
-    // Durable before acknowledging (P6.7, P6.2): resource bytes first, then the line.
+    // Durable before acknowledging (P6.7, P6.2): resource bytes first, then the signer histories the
+    // accepted entry was judged with, then the line. The line is the commit point, so a crash before it
+    // leaves at most bytes and verified histories, never an entry without them.
     for (const r of s.resources) {
       if (resourceDigest(r.bytes) !== r.digest) return { result: "rejected", rule: "P4.3", reason: `resource bytes do not match ${r.digest}` };
     }
     for (const r of s.resources) await this.store.putResource(s.original, r.digest, r.bytes);
+    for (const [did, identity] of overlay) await this.store.putIdentity(did, identity);
     if (isGenesis) await this.store.createLog(s.original, s.entry);
     else await this.store.appendLine(s.original, s.entry);
     return { result: "accepted", checkpoint: entry.versionId, head: entry.versionId };
   }
 
-  /** Verify `text`, the stored lines byte for byte and any candidate line, against the identities the host holds. */
-  private async check(s: Submission, entries: OgEntry[], text: string): Promise<Report> {
+  /**
+   * Verify `text`, the stored lines byte for byte and any candidate line, against the identities the
+   * host holds, with the submission's own (`overlay`) in place of the stored ones for the same DIDs.
+   */
+  private async check(s: Submission, entries: OgEntry[], text: string, overlay: ReadonlyMap<string, string>): Promise<Report> {
     const dids = new Set<string>();
     for (const e of entries) for (const k of ["author", "editor"] as const) {
       const r = e.state[k];
@@ -145,7 +154,7 @@ export class SharedHost {
     }
     const inputs: EvidenceSet["inputs"] = [{ kind: "log", source: "host", bytes: enc.encode(text) }];
     for (const did of dids) {
-      const log = await this.store.getIdentity(did);
+      const log = overlay.get(did) ?? (await this.store.getIdentity(did));
       if (log) inputs.push({ kind: "signer-history", source: `host:${did}`, bytes: enc.encode(log), did });
     }
     return verifyOriginal({ original: s.original, inputs });
