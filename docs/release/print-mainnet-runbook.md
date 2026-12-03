@@ -315,11 +315,17 @@ curl -s https://mempool.space/api/blocks/tip/height; echo
 
 ## Recovery: funds at the funding address that will not be inscribed
 
-`anchor sweep` sends everything at the funding address to an address you give. It uses the key in
-`$STATE` and never prints it. Without `--send` it only shows the transaction. With `--send` it asks first
-(type yes), sends, and marks `$STATE` finished: `fund` then refuses it. It refuses once a commit was
-sent or is seen by the network. In that case the funds are already on their way to the holder: finish
-with `broadcast`.
+Use this when Print aborts after money was sent to the funding address and before step 6
+(`broadcast`): funded then aborted, a short payment, or `fund` refused the sat because it already carries
+an Original. `anchor sweep` sends everything at the funding address to an address you give. It uses the
+key in `$STATE` and never prints it.
+
+It is refused once a commit was sent or is seen by the network. In that case the funds are already on
+their way to the holder: finish with `broadcast`, and never sweep.
+
+Without `--send` it only shows the transaction. With `--send` it asks first (type yes), sends, and marks
+`$STATE` finished. **`--send` must stay last on the line.** The CLI reads a bare word after a flag as
+that flag's value, so `--send <anything>` is not `--send`, and the command only previews.
 
 **Tested on regtest** (`og-anchor-regtest.ts --print`, locally on 3 Dec 2026 and in CI) for:
 - **Funded, then aborted** (fund ran, nothing broadcast): swept in full, less the sweep fee.
@@ -328,67 +334,53 @@ with `broadcast`.
   swept, and that sat stays the first sat of the output it lands in.
 - **Refused after a commit was sent.**
 
-**Guard, before any sweep:** on mempool.space, the funding address must have **no outgoing
-transaction**. If something already spent from it (a commit that was broadcast, or an earlier sweep),
-do not sweep: finish with `broadcast`, or ask. Tested on 3 Dec 2026 against testnet4: it printed STOP for
-the spent testnet4 funding address and OK for an unspent one.
+### The steps
 
-```bash
-FUNDING=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).reveal.fundingAddress)' "$STATE/anchor-state.json")
-curl -s "https://mempool.space/api/address/$FUNDING" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const a=JSON.parse(s);const out=a.chain_stats.spent_txo_count+a.mempool_stats.spent_txo_count;console.log(out===0?"OK: no outgoing transaction":"STOP: "+out+" output(s) already spent from "+a.address+": do not sweep")})'
-```
+1. **Stop the step that is waiting** (Ctrl-C in Terminal B, e.g. a `fund` waiting on a short
+   payment). Do not delete `$STATE`. If `$STATE` is lost or damaged, first restore it (below).
+2. **Guard, before any sweep:** on mempool.space, the funding address must have **no outgoing
+   transaction**. If something already spent from it (a commit that was broadcast, or an earlier sweep),
+   do not sweep: finish with `broadcast`, or ask. Also open
+   `https://mempool.space/address/<funding address>` in a browser: every transaction listed must be
+   incoming. The check was tested on 3 Dec 2026 against testnet4: it printed STOP for the spent testnet4
+   funding address and OK for an unspent one.
 
-Also open `https://mempool.space/address/<funding address>` in a browser: every transaction listed must
-be incoming.
+   ```bash
+   FUNDING=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).reveal.fundingAddress)' "$STATE/anchor-state.json")
+   curl -s "https://mempool.space/api/address/$FUNDING" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const a=JSON.parse(s);const out=a.chain_stats.spent_txo_count+a.mempool_stats.spent_txo_count;console.log(out===0?"OK: no outgoing transaction":"STOP: "+out+" output(s) already spent from "+a.address+": do not sweep")})'
+   ```
 
-```bash
-TO=<a bc1p… receive address of Brian's ordinals wallet>   # check it on the wallet's screen
-"${OG[@]}" sweep "${C[@]}" --to "$TO"                      # preview: inputs, amount, fee, txid; sends nothing
-"${OG[@]}" sweep "${C[@]}" --to "$TO" --send               # asks, then sends
-```
+3. **Preview, check, then send.** Show `$TO` on the wallet's own screen and compare every character.
+   The preview prints the inputs, the amount, the fee and the txid, and sends nothing. Check them, then
+   send. Type yes when asked.
 
+   ```bash
+   TO=<a bc1p… receive address of Brian's ordinals wallet>   # check it on the wallet's screen
+   "${OG[@]}" sweep "${C[@]}" --to "$TO"                      # preview: inputs, amount, fee, txid; sends nothing
+   "${OG[@]}" sweep "${C[@]}" --to "$TO" --send               # --send last; asks, then sends
+   ```
+
+4. **After the sweep:**
+   - The CLI prints `Sent <txid>.` Watch `https://mempool.space/tx/<txid>` until it confirms. Rerun the
+     guard: it must now print STOP (the funding output is spent), which is expected.
+   - `$STATE` is finished: `prepare`, `fund`, `broadcast` and a second `sweep` all refuse it. Keep it,
+     and its backups, as the record of the sweep. Don't reuse it, and don't delete it.
+   - **Then start again with a new `$STATE`** (e.g. `print-2`): set `STATE` and `C` again for the new
+     path, then steps 2 onward (2, 2b, 3, 3b, …), with a new funding address and a new amount. Never send
+     to the old funding address again.
+
+**Notes:**
 - Sweep to an **ordinals** (taproot) wallet address. In the wrong-sat case the output carries an
   inscribed sat, and an ordinary wallet could spend it as fee. On mainnet the CLI refuses any
   destination that is not `bc1p…`.
 - The sweep pays the live rate. **`--max-fee-rate 10` (in `$C`) still caps it**: above 10 sat/vB it
   stops, sending nothing. `--fee-rate N` sets another rate, and it is capped by 10 too. A sweep above
   10 sat/vB means removing the cap deliberately: ask first.
-- After a sweep, `$STATE` is finished: `prepare`, `fund`, `broadcast` and a second `sweep` all refuse it.
-- Then start again with a new `$STATE` (e.g. `print-2`): steps 2 onward.
-- A short payment can also be topped up instead: send one more output of the **full** amount, since `fund`
-  takes the first single output large enough. The short one stays and is swept afterwards.
-
-## Stop signs, and what to do
-
-| Sign | When | Do |
-|---|---|---|
-| The author check (2b) prints `STOP` (not 200, a redirect, not the pinned DID or version, doesn't verify, not the log in `$STATE`, or `$STATE` missing) | before `prepare`, and again before `fund` | Don't prepare or fund. Find out what changed the served log, or fix `$STATE`'s path |
-| `author --adopt` says the key file "cannot sign as that author" | step 2 | Wrong key file. Use the one brian-richter was created from (assertion key `z6MktEf9…`). Never create a new author for Print |
-| `stat` does not print 600 | step 0 | `chmod 600 "$AUTHOR_KEYS"` and check who else could have read it |
-| `STOP: the live fee rate is …` or `… is not a usable number` | `prepare`, `fund` or `broadcast` | Nothing was signed or sent. Wait, then run the same step again. Never remove `--max-fee-rate 10` |
-| `prepare`'s total isn't what you expected, or more than 30 minutes passed | before step 4 | Don't fund. Re-run `prepare` (Timing rule) |
-| The notice shows the wrong file, title or author | before step 4 | Don't fund. Delete `$STATE`; redo steps 2, 2b, 3 |
-| The holder isn't `bc1p…`, or doesn't match the wallet screen | step 3, step 5's summary | Stop. Before step 4: delete `$STATE`, redo 2, 2b, 3. At step 5: answer no; nothing is signed; ask before going on |
-| The wallet would spend an output holding inscriptions or rare sats | step 4 | Stop. Coin control: plain bitcoin only |
-| Paid less than printed | `fund` waits | Recovery (sweep, or top up with one full output) |
-| `fund` refuses the sat (already carries an Original) | `fund` | Recovery (sweep), then a new `$STATE` |
-| `HTTP 403 from a Cloudflare challenge` | any step | Start the ord proxy (Terminal A) and pass `--ord` |
-| `broadcast` says "submitted, not observed", or a tx drops out of the mempool | after step 6 | Run `broadcast` again: it resends the same signed transactions. Never delete `$STATE` |
-| Fees spike after broadcast and it sits unconfirmed | after step 6 | Wait, and rebroadcast if dropped. There is no fee-bump (RBF/CPFP) step in the CLI; ask before attempting one by hand |
-| `verify` not `PASS` | after 6 blocks | Keep `last-run.json` and `$STATE`, and report the diagnostics. The inscription is permanent |
-
-**Rollback:** before step 6 nothing is inscribed. Money at the funding address comes back with
-`anchor sweep` (Recovery). After step 6 the inscription is permanent and cannot be removed.
-
-## Decisions for the owner (open)
-
-- What to Print: the file, its media type and its title (all public and permanent). The cost table
-  is then recomputed for that file's size.
-- The full holder address (`bc1p…`). og-test-1 and og-test-2 used one shown here only as
-  `bc1p0gv9…3p3w`; the runbook needs it in full, checked on the wallet screen.
-- Where the key file that created brian-richter lives (`$AUTHOR_KEYS`), and which machine runs the CLI.
-- Who provides the QuickNode endpoint file for the ord proxy.
-- (Decided 3 December 2026: the live fee rate with a hard stop above 10 sat/vB; the author is Brian's own DID.)
+- **Prefer the sweep for a short payment.** Topping it up also works: send one more output of the
+  **full** amount, since `fund` takes the first single output large enough. But once that Print is
+  broadcast, `sweep` refuses the state (a commit was sent), so this CLI can no longer move the short
+  output. It stays at the funding address, spendable only with the key in `$STATE`. Top up only if
+  Brian accepts leaving that amount there; otherwise sweep, then start again with a new `$STATE`.
 
 ### Restore `$STATE` from a backup
 
@@ -421,3 +413,34 @@ Then, by what the restored state holds:
   commit. Neither case has been tested.
 - **Recovery cases:** run the guard, then `sweep`.
 
+## Stop signs, and what to do
+
+| Sign | When | Do |
+|---|---|---|
+| The author check (2b) prints `STOP` (not 200, a redirect, not the pinned DID or version, doesn't verify, not the log in `$STATE`, or `$STATE` missing) | before `prepare`, and again before `fund` | Don't prepare or fund. Find out what changed the served log, or fix `$STATE`'s path |
+| `author --adopt` says the key file "cannot sign as that author" | step 2 | Wrong key file. Use the one brian-richter was created from (assertion key `z6MktEf9…`). Never create a new author for Print |
+| `stat` does not print 600 | step 0 | `chmod 600 "$AUTHOR_KEYS"` and check who else could have read it |
+| `STOP: the live fee rate is …` or `… is not a usable number` | `prepare`, `fund` or `broadcast` | Nothing was signed or sent. Wait, then run the same step again. Never remove `--max-fee-rate 10` |
+| `prepare`'s total isn't what you expected, or more than 30 minutes passed | before step 4 | Don't fund. Re-run `prepare` (Timing rule) |
+| The notice shows the wrong file, title or author | before step 4 | Don't fund. Delete `$STATE`; redo steps 2, 2b, 3 |
+| The holder isn't `bc1p…`, or doesn't match the wallet screen | step 3, step 5's summary | Stop. Before step 4: delete `$STATE`, redo 2, 2b, 3. At step 5: answer no; nothing is signed; ask before going on |
+| The wallet would spend an output holding inscriptions or rare sats | step 4 | Stop. Coin control: plain bitcoin only |
+| Paid less than printed | `fund` waits | Recovery: sweep, then a new `$STATE` (a top-up leaves the short output stranded; see the Recovery notes) |
+| `fund` refuses the sat (already carries an Original) | `fund` | Recovery (sweep), then a new `$STATE` |
+| `HTTP 403 from a Cloudflare challenge` | any step | Start the ord proxy (Terminal A) and pass `--ord` |
+| `broadcast` says "submitted, not observed", or a tx drops out of the mempool | after step 6 | Run `broadcast` again: it resends the same signed transactions. Never delete `$STATE` |
+| Fees spike after broadcast and it sits unconfirmed | after step 6 | Wait, and rebroadcast if dropped. There is no fee-bump (RBF/CPFP) step in the CLI; ask before attempting one by hand |
+| `verify` not `PASS` | after 6 blocks | Keep `last-run.json` and `$STATE`, and report the diagnostics. The inscription is permanent |
+
+**Rollback:** before step 6 nothing is inscribed. Money at the funding address comes back with
+`anchor sweep` (Recovery). After step 6 the inscription is permanent and cannot be removed.
+
+## Decisions for the owner (open)
+
+- What to Print: the file, its media type and its title (all public and permanent). The cost table
+  is then recomputed for that file's size.
+- The full holder address (`bc1p…`). og-test-1 and og-test-2 used one shown here only as
+  `bc1p0gv9…3p3w`; the runbook needs it in full, checked on the wallet screen.
+- Where the key file that created brian-richter lives (`$AUTHOR_KEYS`), and which machine runs the CLI.
+- Who provides the QuickNode endpoint file for the ord proxy.
+- (Decided 3 December 2026: the live fee rate with a hard stop above 10 sat/vB; the author is Brian's own DID.)
