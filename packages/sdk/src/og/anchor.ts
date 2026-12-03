@@ -20,6 +20,7 @@ import {
   type BitcoinNetwork, type BodyMode, type Descriptor, type OgEntry, type Report,
 } from "@originals/vh/og";
 import type { JsonObject } from "@originals/vh/json";
+import { didWebvhLogUrl } from "@originals/vh/webvh";
 import { checkAuthorLog, createAuthorDid, DEFAULT_AUTHOR_DOMAIN, type AuthorLogCheck } from "./author-did.js";
 import { readSatEvidence, withResolvedSigner } from "./evidence.js";
 import { checkAddress, fundingAddress, hex, plan, signChain } from "./inscribe.js";
@@ -46,6 +47,12 @@ export interface Ctx {
   io: Io;
   /** Fetch for checking the author's did.jsonl at its URL; tests point it at a local server. */
   fetchAuthorLog?: (url: string) => Promise<string | null>;
+  /**
+   * The highest fee rate (sat/vB) any step may use (`--max-fee-rate`). `prepare` refuses to lock in a
+   * higher rate; `fund` and `broadcast` read the live rate again and stop, before signing or sending,
+   * when it is above this. Unset: no cap.
+   */
+  maxFeeRate?: number;
   /** @internal Lower buyer classification budget for local tests. */
   buyerClassificationVisits?: number;
   /** How long to wait for a condition before giving up, in ms. */
@@ -104,6 +111,23 @@ function authorRef(s: AnchorState, ctx: Ctx): AuthorRef {
   return { did: s.author.did, verificationMethod: s.author.verificationMethod, versionId: s.author.versionId, log: s.author.log, signer: keys.assertion };
 }
 
+/** Thrown when a fee rate is above `--max-fee-rate`: nothing was signed or sent. */
+export class FeeRateTooHighError extends Error {
+  constructor(readonly rate: number, readonly max: number, readonly when: string) {
+    super(`STOP: the ${when} fee rate is ${rate} sat/vB, above the limit of ${max} sat/vB; nothing was signed or sent. Run this step again when the rate is lower.`);
+    this.name = "FeeRateTooHighError";
+  }
+}
+
+/** The live rate, refused when above the cap (`--max-fee-rate`); undefined when there is no cap. */
+async function liveFeeRateWithinCap(ctx: Ctx, when: string): Promise<number | undefined> {
+  if (ctx.maxFeeRate === undefined) return undefined;
+  const live = await ctx.chain.feeRate();
+  ctx.io.say(`Live fee rate: ${live} sat/vB (limit ${ctx.maxFeeRate}).`);
+  if (live > ctx.maxFeeRate) throw new FeeRateTooHighError(live, ctx.maxFeeRate, when);
+  return live;
+}
+
 async function until<T>(ctx: Ctx, what: string, f: () => Promise<T | undefined>): Promise<T> {
   const deadline = Date.now() + (ctx.timeoutMs ?? 6 * 3600_000);
   let announced = false;
@@ -121,6 +145,35 @@ async function until<T>(ctx: Ctx, what: string, f: () => Promise<T | undefined>)
 
 // ---------------------------------------------------------------------------
 // Step 1: the author DID
+
+/**
+ * Adopt an author DID that is already published, instead of creating one: fetch its log from `url` (no
+ * redirects), verify it, and require that the key file's assertion key is the key its latest version lists
+ * for assertion, so this key file can sign as that DID. Records the author as resolved. Signs nothing.
+ */
+export async function stepAdoptAuthor(ctx: Ctx, url: string): Promise<AnchorState> {
+  const s = loadState(ctx.stateDir, ctx.network);
+  const fetchLog = ctx.fetchAuthorLog ?? (async (u: string) => { const r = await fetch(u, { redirect: "error" }); return r.ok ? r.text() : null; });
+  const log = await fetchLog(url);
+  if (log === null) throw new Error(`the author log is not served at ${url} (HTTP 200 required)`);
+  let did: string;
+  try { did = (JSON.parse(log.split("\n")[0]!) as { state: { id: string } }).state.id; } catch { throw new Error(`${url} is not a did:webvh log`); }
+  const c = await checkAuthorLog(did, log);
+  if (!c.ok) throw new Error(`the author log at ${url} does not verify: ${c.reason}`);
+  if (didWebvhLogUrl(did) !== url) throw new Error(`${did} is served from ${didWebvhLogUrl(did)}, not ${url}`);
+  const head = c.versions[c.versions.length - 1]!;
+  const { keys, warning } = readKeyFile(ctx.keyFile);
+  if (warning) ctx.io.say(`Warning: ${warning}`);
+  const methods = (head.document.verificationMethod ?? []) as Array<{ id: string; publicKeyMultibase?: string }>;
+  const assertion = new Set((head.document.assertionMethod ?? []) as string[]);
+  const method = methods.find((m) => m.publicKeyMultibase === keys.assertion.publicKeyMultibase && assertion.has(m.id));
+  if (!method) throw new Error(`the key file's assertion key is not an assertion key of ${did}: this key file cannot sign as that author`);
+  if (s.author && s.author.did !== did) throw new Error(`${ctx.stateDir} already signs as ${s.author.did}; use a new state directory`);
+  s.author = { did, url, log, verificationMethod: method.id, versionId: head.versionId, resolved: true };
+  saveState(ctx.stateDir, s);
+  ctx.io.say(`Author DID adopted: ${did} (version ${head.versionId}, key ${method.id}), served at ${url}.`);
+  return s;
+}
 
 export async function stepAuthor(ctx: Ctx, opts: { name: string; domain?: string; wait?: boolean }): Promise<AnchorState> {
   const s = loadState(ctx.stateDir, ctx.network);
@@ -180,6 +233,8 @@ export async function stepPrepare(ctx: Ctx, opts: { file: string; name?: string;
   const parts = anchoringPublication([genesis, probe], choice.body === "preview" ? choice.preview!.bytes : choice.body === "full" ? bytes : null);
   const secret = s.reveal ? hex.decode(s.reveal.secretHex) : new Uint8Array(randomBytes(32));
   const feeRate = opts.feeRate ?? (await ctx.chain.feeRate());
+  // The rate is locked in here: the funding amount and every later signature depend on it.
+  if (ctx.maxFeeRate !== undefined && feeRate > ctx.maxFeeRate) throw new FeeRateTooHighError(feeRate, ctx.maxFeeRate, opts.feeRate === undefined ? "live" : "requested");
   const postage = opts.postage ?? 1_000n;
   const p = plan({ secret, network: ctx.network, envelopes: parts.map((x) => x.envelope), holder: opts.holder, feeRate, postage });
   const funding = fundingAddress(secret, ctx.network);
@@ -227,6 +282,9 @@ export async function stepFund(ctx: Ctx, opts: { yes?: boolean } = {}): Promise<
     s.funding = { txid: utxo.txid, vout: utxo.vout, amount: utxo.value.toString(), sat: sat.toString() };
     saveState(ctx.stateDir, s);
   }
+  // Before anything is signed: the live rate must be within the cap (Brian, 3 December 2026: stop above 10 sat/vB).
+  const live = await liveFeeRateWithinCap(ctx, "live");
+  if (live !== undefined && live > reveal.feeRate) ctx.io.say(`Note: the live rate (${live} sat/vB) is above the rate locked in at prepare (${reveal.feeRate} sat/vB); the inscription may take longer to confirm.`);
   const author = authorRef(s, ctx);
   const sat = BigInt(s.funding.sat);
   ctx.io.say(`Anchoring sat: ${sat} (${btcoDid(ctx.network, sat)}).`);
@@ -270,6 +328,12 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
     if (!verified.ok) throw new Error(`the local copy does not verify; stopped before broadcast: ${verified.problems.join("; ")}`);
     return anchoringPublication(entries, bodyBytes(s, bytes));
   };
+  // Before the first signature or send: the live rate must be within the cap. Once something was sent, a
+  // re-run only resends those same transactions, so a spike can never strand a commit without its reveal.
+  if (!s.broadcast?.length) {
+    const live = await liveFeeRateWithinCap(ctx, "live");
+    if (live !== undefined && live > s.reveal.feeRate) ctx.io.say(`Note: the live rate (${live} sat/vB) is above the rate locked in at prepare (${s.reveal.feeRate} sat/vB); the inscription may take longer to confirm.`);
+  }
   let parts: ReturnType<typeof anchoringPublication> | undefined;
   if (!s.signed) {
     parts = await readPublication();

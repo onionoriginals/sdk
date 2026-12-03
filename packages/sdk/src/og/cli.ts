@@ -18,10 +18,14 @@
  *
  * Options:
  *   --name <author name>          path segment: did:webvh:<SCID>:<domain>:authors:<name>   (author, run)
+ *   --adopt <did.jsonl URL>       author: use a DID already published at that URL instead of creating one;
+ *                                 the key file's assertion key must be that DID's assertion key
  *   --domain <domain>             default originals.build                                     (author, run)
  *   --file <path> --media-type <type> [--title <name>] [--body preview|full|none] [--preview <file>]
  *   --holder <address>            the ordinals-capable address that receives the sat      (prepare, run)
- *   --fee-rate <sat/vB> --postage <sats>
+ *   --fee-rate <sat/vB> --postage <sats>   default: the live rate (mempool.space hourFee) at prepare
+ *   --max-fee-rate <sat/vB>       stop, before signing or sending, when the rate is above this: prepare checks the
+ *                                 rate it locks in; fund and broadcast check the live rate again
  *   --esplora <url>               default mempool.space for the network
  *   --rpc-url <url> --rpc-auth <user:pass>   Bitcoin Core RPC instead of Esplora (regtest)
  *   --ord <url>                   ord 0.29.x explorer (--index-sats); default ordinals.com on mainnet, required elsewhere
@@ -36,7 +40,7 @@ import { createInterface } from "node:readline/promises";
 import { parseBtco, presentationWarnings, type BitcoinNetwork, type BodyMode } from "@originals/vh/og";
 import { CoreRpcBackend, EsploraBackend, MEMPOOL_SPACE, ORD_EXPLORER, OrdExplorer, type ChainBackend } from "./chain.js";
 import { generateKeyFile } from "./keys.js";
-import { stepAuthor, stepBroadcast, stepFund, stepPrepare, stepVerify, type Ctx } from "./anchor.js";
+import { stepAdoptAuthor, stepAuthor, stepBroadcast, stepFund, stepPrepare, stepVerify, type Ctx } from "./anchor.js";
 import { checkBuyer, type BuyerCheck } from "./buyer.js";
 import { aliasSigningRequest, bundleEvidence, checkBundleAlias, describeAliasCheck, inspectBundle } from "./alias.js";
 
@@ -61,6 +65,12 @@ function need(flags: Map<string, string | true>, name: string): string {
   const v = flags.get(name);
   if (typeof v !== "string") throw new Error(`--${name} is required`);
   return v;
+}
+
+function positiveNumber(v: string | true | undefined, name: string): number {
+  const n = Number(v);
+  if (typeof v !== "string" || !Number.isFinite(n) || n <= 0) throw new Error(`${name} needs a positive number of sat/vB`);
+  return n;
 }
 
 export function backendsFrom(flags: Map<string, string | true>, network: BitcoinNetwork): { chain: ChainBackend; ord: OrdExplorer } {
@@ -115,6 +125,7 @@ export async function main(argv: string[]): Promise<number> {
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     },
     pollMs: Number(flags.get("poll-ms") ?? 15_000),
+    ...(flags.has("max-fee-rate") ? { maxFeeRate: positiveNumber(flags.get("max-fee-rate"), "--max-fee-rate") } : {}),
   };
   const prepare = () => stepPrepare(ctx, {
     file: need(flags, "file"), mediaType: need(flags, "media-type"), name: flags.get("title") as string | undefined,
@@ -123,7 +134,10 @@ export async function main(argv: string[]): Promise<number> {
     postage: flags.has("postage") ? BigInt(flags.get("postage") as string) : undefined,
   });
   const verifyOpts = () => ({ out: flags.get("out") as string | undefined, minConfirmations: flags.has("min-confirmations") ? Number(flags.get("min-confirmations")) : undefined });
-  const author = () => stepAuthor(ctx, { name: need(flags, "name"), domain: flags.get("domain") as string | undefined });
+  // --adopt <did.jsonl URL>: sign as an author DID already published (its key file must hold its assertion key).
+  const author = () => typeof flags.get("adopt") === "string"
+    ? stepAdoptAuthor(ctx, flags.get("adopt") as string)
+    : stepAuthor(ctx, { name: need(flags, "name"), domain: flags.get("domain") as string | undefined });
   try {
     if (step === "author") await author();
     else if (step === "prepare") await prepare();

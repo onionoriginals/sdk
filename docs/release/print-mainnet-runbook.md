@@ -26,7 +26,7 @@ broadcast code is the code that ran og-test-1 and og-test-2.
 | Funding wallet | Any mainnet wallet Brian controls, any address type (Sparrow, Xverse, a hardware wallet, …) | Brian's wallet | Sends one payment |
 | One-time funding address | A taproot (P2TR, `bc1p…`) address that `prepare` derives from a fresh key | `$STATE/anchor-state.json`, mode 0600, on the machine running the CLI | Holds the payment until the reveal spends it |
 | Holder | Brian's ordinals-capable taproot (`bc1p…`) address | Brian's wallet | Receives the sat, with 1,000 sats of postage |
-| Author | Brian's own author DID, `did:webvh:<SCID>:originals.build:authors:brian-richter`, served at https://originals.build/authors/brian-richter/did.jsonl (see "The author DID") | Brian's author key file, e.g. `~/originals-keys/brian-richter-keys.json` (mode 0600, `originals-og keygen`) | Never. It only signs the Original's entries |
+| Author | Brian's own author DID, `did:webvh:QmXNe1wV5iywioMujrM3KXC5mpbHKkgrFJnQncMRXg84V2:originals.build:authors:brian-richter`, live at https://originals.build/authors/brian-richter/did.jsonl (originals.build #87, `f47ac964`) | The `originals-author-keys/1` key file it was created from (the one whose assertion key is `#key-1`, `z6MktEf9cALwNTcc2VmpjvZD7r7R943syeJJM7oVBeYToA4d`), mode 0600; below as `$AUTHOR_KEYS` | Never. It only signs the Original's entries |
 
 No private key is ever printed by the CLI, put in this repository or sent anywhere. Keep `$STATE` until
 the reveal confirms; it is the only copy of the funding key and the signed transactions.
@@ -40,78 +40,95 @@ the reveal confirms; it is the only copy of the funding key and the signed trans
 - **Metadata** is the CBOR of the Original's two signed entries: genesis, and the anchoring entry
   naming the sat. It holds no author history (D22).
 - **The Original** is a new did:og, named by its genesis entry. Its title is `--title`, and its
-  author is Brian's DID, `did:webvh:<SCID>:originals.build:authors:brian-richter`.
+  author is Brian's DID, `did:webvh:QmXNe1wV5iywioMujrM3KXC5mpbHKkgrFJnQncMRXg84V2:originals.build:authors:brian-richter`.
 - **Size**, from og-test-2: a 226-byte body made a 2,376-byte envelope, in a 111 vB commit plus a
   723 vB reveal (834 vB). Each extra byte of body adds about 0.25 vB. `prepare` prints the exact size
   for the file you choose.
 - **Public and permanent:** the file, its title and metadata, and the author DID (brian-richter). `prepare` prints
   this notice before any money moves.
 
-## The author DID: `authors/brian-richter` (decided 3 December 2026)
+## The author DID: `authors/brian-richter` (decided, and live, 3 December 2026)
 
-Print is authored by Brian's own did:webvh, not og-test-1. Its log is published by a separate
-originals.build pull request (Originaux's draft, `apps/landing/authors/brian-richter/did.jsonl`),
-which is merged only with Brian's OK.
+Print is authored by Brian's own did:webvh, not og-test-1. It is live:
 
-**How the CLI points at it.** The CLI does not take a DID string. The `author` step creates the DID
-from the key file (`--key`) and `--name brian-richter`, and stores it in `$STATE`, along with the
-`did.jsonl` to serve. `prepare` and `fund` then sign as that DID, with that key file's assertion key.
-The SCID depends on the time it was created, so it has to happen once, in this order:
+- **DID:** `did:webvh:QmXNe1wV5iywioMujrM3KXC5mpbHKkgrFJnQncMRXg84V2:originals.build:authors:brian-richter`
+- **Log:** https://originals.build/authors/brian-richter/did.jsonl. One entry, version
+  `1-QmXfDsVkyhKX3mVFTvy9f9fNqx42DnLG2uM74nkXWPeNvm`, published by originals.build #87 (merged as
+  `f47ac964`). Checked read-only on 3 December 2026: HTTP 200, `application/jsonl`, verifies.
+- **Assertion key** `#key-1`: `z6MktEf9cALwNTcc2VmpjvZD7r7R943syeJJM7oVBeYToA4d`. The update key is
+  `z6MkgGA2guNV68YKbSDh8oNJiX6Us9TLtzqjwN4JayzvttH7`.
 
-1. Brian makes his key file: `node packages/sdk/dist/og/cli.js keygen --out ~/originals-keys/brian-richter-keys.json`.
-   Mode 0600; never share or commit it.
-2. Brian runs the `author` step (step 2 below) in the Print `$STATE`. It writes `$STATE/did.jsonl`
-   and stops at "Is it served at https://originals.build/authors/brian-richter/did.jsonl?". Answer
-   **no** for now: the record stays in `$STATE`, and re-running resumes from it.
-3. **That exact file**, byte for byte, is what the originals.build pull request serves at
-   `apps/landing/authors/brian-richter/did.jsonl`. If the pull request already carries a
-   `did.jsonl` made anywhere else, or from another key file, replace it with `$STATE/did.jsonl`:
-   the CLI refuses a served log that differs from the one it created, and a log made from another
-   key cannot be signed for.
-4. Brian OKs that pull request; it is merged and deployed.
-5. The read-only check below passes. Then re-run the `author` step and answer **yes**: it fetches
-   the log, verifies it, checks it is byte-for-byte `$STATE/did.jsonl`, and marks the author resolved.
+**How the CLI points at it: `author --adopt <URL>`.** Do **not** run `author --name brian-richter`:
+that creates a new, different DID (its SCID depends on when it is made). `--adopt` does the following,
+and signs nothing:
+- fetches the log from that URL, with no redirects and HTTP 200 required;
+- verifies it, and checks the DID's own address is that URL;
+- refuses unless the key file's assertion key is the DID's assertion key, so a key file that cannot
+  sign as Brian is caught here, not at broadcast;
+- records the DID in `$STATE` as resolved.
 
-**What must be live before `prepare`, and again before `fund`:**
-- `https://originals.build/authors/brian-richter/did.jsonl` answers **HTTP 200** without a redirect,
-  served as `application/jsonl` (originals.build serves `apps/landing/authors/<name>/did.jsonl` this way).
-- The log verifies as `did:webvh:<SCID>:originals.build:authors:brian-richter`.
-- It is byte-for-byte the log in `$STATE`, the one the CLI signs as.
+`prepare` and `fund` then sign as that DID, with that key file. The key file must be the one the DID
+was created from (`$AUTHOR_KEYS` below).
 
-The check is read-only (it fetches the URL and reads `$STATE/anchor-state.json`; it writes nothing):
+**What must be live, at this URL, before `prepare` and again before `fund`:**
+- `https://originals.build/authors/brian-richter/did.jsonl` answers **HTTP 200** without a redirect.
+- It verifies as `did:webvh:QmXNe1wV5iywioMujrM3KXC5mpbHKkgrFJnQncMRXg84V2:originals.build:authors:brian-richter`.
+- It is byte-for-byte the log adopted into `$STATE`.
+
+The check is read-only. It fetches the URL and reads `$STATE/anchor-state.json`, and writes nothing:
 
 ```sh
 node packages/sdk/scripts/check-author-log.mjs https://originals.build/authors/brian-richter/did.jsonl "$STATE"
 ```
 
-Exit 0 prints `OK: … verifies, latest version …` and `OK: it is exactly the author log in $STATE`.
-Exit 2 prints `STOP: …` (the stop signs are below). Before the pull request is live, it prints
-`STOP: … answered HTTP 404`, which is expected and means: do not prepare.
+It must print `OK` twice: the log is served and verifies, and it is exactly the one in `$STATE`. A
+`STOP: …` line, with exit 2, means do not prepare or fund (see "Stop signs").
 
 The log must stay served for good. Verifiers resolve the author from that URL, and it is never
-inscribed (D22). If it is removed later, the Print still exists on Bitcoin, but its author can no
-longer be checked.
+inscribed (D22).
 
-## Cost (checked 2026-12-03 07:51 UTC)
+## Fee rate: live, with a hard stop above 10 sat/vB (decided 3 December 2026)
+
+Brian: "Use the live fee rate, stop if it's over 10 sat/vB."
+
+- **Where the rate is set.** A Print's fee rate is fixed when it is prepared: the funding amount and
+  the commit and reveal signatures all depend on it. So `prepare` reads the live rate
+  (mempool.space `hourFee`, from https://mempool.space/api/v1/fees/recommended) and locks it in.
+  Do not pass `--fee-rate`.
+- **The hard stop.** Every step runs with `--max-fee-rate 10`:
+  - `prepare` refuses to lock in a live rate above 10 sat/vB. It writes no funding key and prints no
+    funding address.
+  - `fund` reads the live rate again **before signing**, and stops above 10.
+  - `broadcast` reads the live rate again **before signing or sending**, and stops above 10.
+  - Each stop prints `STOP: the live fee rate is N sat/vB, above the limit of 10 sat/vB; nothing was
+    signed or sent`, and nothing is signed or broadcast. Run the same step again later, when the rate
+    is lower.
+- **When the live rate rose but is still within 10.** `fund` and `broadcast` go ahead at the rate
+  locked in at `prepare`, and say so. The inscription may take longer to confirm.
+- **After the commit is out.** Once `broadcast` has sent anything, re-running it only resends those
+  same signed transactions, whatever the rate, so a fee spike can never leave a commit without its
+  reveal.
+
+### Cost at today's rate (checked 2026-12-03 07:51 UTC)
 
 - **Fee rates:** https://mempool.space/api/v1/fees/recommended gave fastest 3, half-hour 3, hour 3
-  and economy 2 sat/vB.
+  and economy 2 sat/vB. The CLI uses `hourFee`, which was 3.
 - **BTC/CAD:** 80,132, from https://mempool.space/api/v1/prices at the same time.
-- **Size:** 842 vB, the estimate `prepare` gave for a 251-byte text body.
+- **Size:** 842 vB, the estimate `prepare` gave for a 251-byte text body. og-test-2 measured
+  111 + 723 = 834 vB for a 226-byte body.
 
-| Fee rate | Inscription fees | + postage (stays on the sat) | Funding payment | In CAD |
+| Live rate | Inscription fees | + postage (stays on the sat) | Funding payment | In CAD |
 |---|---|---|---|---|
 | 2 sat/vB | 1,684 sats | 1,000 | 2,684 sats | $2.15 |
-| 3 sat/vB (current) | 2,526 sats | 1,000 | 3,526 sats | $2.83 |
-| 10 sat/vB (ceiling) | 8,420 sats | 1,000 | 9,420 sats | $7.55 |
+| 3 sat/vB (today) | 2,526 sats | 1,000 | 3,526 sats | $2.83 |
+| 10 sat/vB (the stop) | 8,420 sats | 1,000 | 9,420 sats | $7.55 |
 
-- **Funding wallet's own fee:** the wallet pays its own fee to send the payment, about 150 vB at the
-  rate it picks: about 450 sats ($0.36) at 3 sat/vB.
-- **Of the funding payment,** the 1,000 sats of postage come back to Brian's holder address with the
-  sat; only the inscription fees are spent.
-- **Funding ask:** have 10,000 sats available. At today's rate, Brian sends about 3,526 sats (the
-  exact figure is what `prepare` prints) plus his wallet's ~450-sat fee: about 4,000 sats ($3.21),
-  of which 1,000 come back on the sat.
+- **Funding wallet's own fee:** the wallet pays its own fee to send the payment, about 150 vB at its
+  rate: about 450 sats ($0.36) at 3 sat/vB.
+- **Funding ask:** have 11,000 sats ($8.81) available. That covers the worst case under the cap:
+  9,420 sats plus the wallet's fee of about 1,500 at 10 sat/vB. At today's rate Brian spends about
+  4,000 sats ($3.21), of which 1,000 come back on the sat. `prepare`
+  prints the exact figure; send exactly that, or a little more.
 
 ## Commands, in order
 
@@ -128,21 +145,23 @@ bun packages/sdk/scripts/ord-quicknode-proxy.ts                # read-only; leav
 
 OG=(node packages/sdk/dist/og/cli.js anchor)
 STATE=~/originals-anchor/print-1                                # new, empty directory
-C=(--state "$STATE" --key ~/originals-keys/brian-richter-keys.json --network mainnet --ord http://127.0.0.1:8787)
+AUTHOR_KEYS=<path to the key file brian-richter was created from>   # mode 0600; never printed or shared
+C=(--state "$STATE" --key "$AUTHOR_KEYS" --network mainnet --ord http://127.0.0.1:8787 --max-fee-rate 10)
 
-# 2. The author (see "The author DID"): creates Brian's DID from his key file, LOCALLY, and writes
-#    $STATE/did.jsonl. Answer "no" until that file is live on originals.build; then re-run and answer "yes".
+# 2. The author: adopt Brian's live DID (see "The author DID"). Reads the URL and the key file; signs nothing.
+#    Refuses unless the key file's assertion key is the DID's #key-1. Never use --name here: that makes a new DID.
 mkdir -p "$STATE" && chmod 700 "$STATE"
-"${OG[@]}" author "${C[@]}" --name brian-richter
+"${OG[@]}" author "${C[@]}" --adopt https://originals.build/authors/brian-richter/did.jsonl
 
 # 2b. Read-only: the author log is live, verifies, and is the one in $STATE. Must print OK twice.
 node packages/sdk/scripts/check-author-log.mjs https://originals.build/authors/brian-richter/did.jsonl "$STATE"
 
-# 3. Prepare: signs the genesis entry LOCALLY and writes the funding key to $STATE (0600).
-#    Prints the body, the permanence notice, the size, the fee and the funding address and amount.
-#    Sends nothing. Stop here if anything printed is wrong (see "Stop signs").
+# 3. Prepare: reads the LIVE fee rate and locks it in; stops (STOP, nothing written) above 10 sat/vB.
+#    Signs the genesis entry LOCALLY and writes the funding key to $STATE (0600). Prints the body, the
+#    permanence notice, the size, the fee and the funding address and amount. Sends nothing.
+#    Stop here if anything printed is wrong (see "Stop signs"). No --fee-rate: the rate is the live one.
 "${OG[@]}" prepare "${C[@]}" --file <work file> --media-type <type> --title "<title>" \
-  --body full --holder <Brian's bc1p… holder address> [--fee-rate <sat/vB>]
+  --body full --holder <Brian's bc1p… holder address>
 ```
 
 **Funding (money moves, from Brian's wallet):**
@@ -157,13 +176,15 @@ node packages/sdk/scripts/check-author-log.mjs https://originals.build/authors/b
 # 5. Fund: waits for the funding output to confirm once, finds its first sat (refusing a sat that
 #    already carries an Originals inscription), checks the local copy, then ASKS:
 #    "Sign the anchoring entry for did:btco:<sat> and inscribe 1 inscription(s) on mainnet?". Type yes.
+#    It first reads the live fee rate: above 10 sat/vB it stops with STOP and signs nothing.
 #    It signs the anchoring entry. Nothing is sent. Run 2b again first: it must still print OK twice.
 node packages/sdk/scripts/check-author-log.mjs https://originals.build/authors/brian-richter/did.jsonl "$STATE"
 "${OG[@]}" fund "${C[@]}"
 
-# 6. Broadcast: signs the commit and reveal (if not yet signed) and SENDS them. No further prompt
-#    unless its route check warns. This is the point of no return. A re-run resends the same signed
-#    transactions; it never re-signs.
+# 6. Broadcast: first reads the live fee rate; above 10 sat/vB it stops with STOP, signing and sending
+#    nothing. Otherwise it signs the commit and reveal (if not yet signed) and SENDS them, with no
+#    further prompt unless its route check warns. This is the point of no return. A re-run resends the
+#    same signed transactions (even if the rate has since risen); it never re-signs.
 "${OG[@]}" broadcast "${C[@]}"
 ```
 
@@ -202,9 +223,10 @@ entries name. `last-run.json` holds txids, the sat and the report, and no keys.
 
 | Sign | When | Do |
 |---|---|---|
-| The author check (2b) prints `STOP`: not HTTP 200 (e.g. 404 before the originals.build pull request is live, or a redirect), not a did:webvh log, does not verify, or not byte-for-byte `$STATE/did.jsonl` | before `prepare`, and again before `fund` | Don't prepare, and don't fund. Fix the served file (it must be `$STATE/did.jsonl`, deployed). Re-run the check until it prints OK twice |
-| The `author` step keeps waiting ("the DID to resolve … not served yet", or "the served log differs from the one created") | step 2 | Same as above. Never re-create the author in a new `$STATE` after the log is published: that makes a different DID |
-| Fee rate above 10 sat/vB, or `prepare`'s total not what you expected | before funding | Don't fund. Delete `$STATE`, re-run `prepare` later or with `--fee-rate` |
+| The author check (2b) prints `STOP`: not HTTP 200 (or a redirect), not a did:webvh log, doesn't verify, or isn't byte-for-byte the log adopted into `$STATE` | before `prepare`, and again before `fund` | Don't prepare or fund. The served log must be originals.build #87's file, unchanged. Find out what changed it before going on |
+| `author --adopt` says the key file "cannot sign as that author" | step 2 | Wrong key file. Use the one brian-richter was created from (assertion key `z6MktEf9…`). Never create a new author for Print |
+| `STOP: the live fee rate is N sat/vB, above the limit of 10 sat/vB` | `prepare`, `fund` or `broadcast` | Nothing was signed or sent. Wait, then run the same step again. Don't remove `--max-fee-rate 10`, and don't pass `--fee-rate` |
+| `prepare`'s total isn't what you expected | before funding | Don't fund. Delete `$STATE` and prepare again later |
 | The notice shows the wrong file, title or author | before funding | Don't fund. Delete `$STATE` and prepare again |
 | The funding wallet would spend an output holding inscriptions or rare sats | funding | Stop. Use coin control to spend plain bitcoin only |
 | Paid less than the printed amount, or in two outputs | `fund` waits | Send one more single output of the full amount to the same address; `fund` takes the first that is large enough. The short one stays at the funding address, which only `$STATE` can spend |
@@ -222,5 +244,6 @@ inscription is permanent and cannot be removed.
 
 - What to Print: the file, its media type and its title (all public and permanent).
 - The holder address (`bc1p…`). og-test-1 and og-test-2 used `bc1p0gv9…3p3w`.
-- The fee rate: mempool.space's current rate (default) or a fixed `--fee-rate`.
-- (Decided 3 December 2026: the author is Brian's own DID, `authors/brian-richter`; see "The author DID".)
+- (Decided 3 December 2026: the live fee rate, with a hard stop above 10 sat/vB; see "Fee rate".)
+- (Decided 3 December 2026: the author is Brian's own DID, `authors/brian-richter`, now live; see "The author DID".)
+- Where the key file that created brian-richter lives (`$AUTHOR_KEYS`). It must be on the machine running Print, mode 0600.

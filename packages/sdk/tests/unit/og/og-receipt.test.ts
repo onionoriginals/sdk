@@ -12,7 +12,7 @@ import { generateKeyFile } from '../../../src/og/keys.js';
 import { createAuthorDid } from '../../../src/og/author-did.js';
 import { anchoringPublication, createAnchoringEntry, createGenesis, type AuthorRef } from '../../../src/og/original.js';
 import { fundingAddress, hex, scureNetwork, signChain } from '../../../src/og/inscribe.js';
-import { authorWarnings, loadState, saveState, stepBroadcast, stepVerify, type AnchorState, type Ctx } from '../../../src/og/anchor.js';
+import { FeeRateTooHighError, authorWarnings, loadState, saveState, stepBroadcast, stepFund, stepPrepare, stepVerify, type AnchorState, type Ctx } from '../../../src/og/anchor.js';
 import { knownSignerSatSharesHolderOutput, matchExpectedPurchaseOutput, readSatEvidence } from '../../../src/og/evidence.js';
 import { buyerCommand, describeBuyerCheck } from '../../../src/og/cli.js';
 import { checkBuyer } from '../../../src/og/buyer.js';
@@ -515,6 +515,83 @@ describe('broadcast (P9.18, P9.6)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  describe('--max-fee-rate: the live rate is checked before anything is signed or sent (stop above the cap)', () => {
+    const capped = (dir: string, keyFile: string, chain: ChainBackend, said: string[], confirm = async () => true): Ctx =>
+      ({ ...ctxOf(dir, keyFile, chain, said), maxFeeRate: 10, io: { say: (l) => said.push(l), confirm, sleep: async () => {} } });
+
+    test('prepare refuses to lock in a live rate above the cap, and saves no funding key', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        saveState(dir, { version: 1, network: 'regtest', author: s.author });
+        const said: string[] = [];
+        const r = stepPrepare(capped(dir, keyFile, { ...chainWith(() => null, []), feeRate: async () => 12 }, said), { file: s.original!.file, mediaType: 'text/markdown', body: 'full', holder: addr(2) });
+        await expect(r).rejects.toBeInstanceOf(FeeRateTooHighError);
+        await expect(r).rejects.toThrow('the live fee rate is 12 sat/vB, above the limit of 10 sat/vB; nothing was signed or sent');
+        expect(loadState(dir, 'regtest').reveal).toBeUndefined();
+        // A rate within the cap is locked in as usual.
+        await stepPrepare(capped(dir, keyFile, { ...chainWith(() => null, []), feeRate: async () => 10 }, said), { file: s.original!.file, mediaType: 'text/markdown', body: 'full', holder: addr(2) });
+        expect(loadState(dir, 'regtest').reveal?.feeRate).toBe(10);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('fund stops before signing the anchoring entry when the live rate is above the cap; nothing is asked or signed', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        delete s.anchoringEntry;
+        saveState(dir, s);
+        let asked = 0;
+        const r = stepFund(capped(dir, keyFile, { ...chainWith(() => null, []), feeRate: async () => 11 }, [], async () => { asked++; return true; }));
+        await expect(r).rejects.toBeInstanceOf(FeeRateTooHighError);
+        expect(asked).toBe(0);
+        expect(loadState(dir, 'regtest').anchoringEntry).toBeUndefined();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('broadcast stops before signing or sending when the live rate is above the cap', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const sent: string[] = [];
+        await expect(stepBroadcast(capped(dir, keyFile, { ...chainWith(() => null, sent), feeRate: async () => 10.5 }, []))).rejects.toBeInstanceOf(FeeRateTooHighError);
+        expect(sent).toEqual([]);
+        expect(loadState(dir, 'regtest').signed).toBeUndefined();
+        expect(loadState(dir, 'regtest').broadcast).toBeUndefined();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('once sent, a rebroadcast of the same transactions goes ahead even if the rate rose: a commit is never stranded', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const first: string[] = [];
+        await stepBroadcast(capped(dir, keyFile, { ...chainWith(() => null, first), feeRate: async () => 3 }, []));
+        expect(first.length).toBeGreaterThan(0);
+        const again: string[] = [];
+        await stepBroadcast(capped(dir, keyFile, { ...chainWith(() => null, again), feeRate: async () => 50 }, []));
+        expect(again).toEqual(first);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('without --max-fee-rate nothing changes (no extra rate read)', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        let reads = 0;
+        await stepBroadcast(ctxOf(dir, keyFile, { ...chainWith(() => null, []), feeRate: async () => { reads++; return 99; } }, []));
+        expect(reads).toBe(0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 
   test('T9-127: a rebroadcast sends the same transactions; no entry is re-signed or rebased', async () => {
