@@ -14,15 +14,16 @@
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import {
   OG_LIMITS, OG_METHOD, btcoDid, buyerTransferResult, listsKey, presentationWarnings, resourceDigest, verifyOriginalForBuyer,
   type BitcoinNetwork, type BodyMode, type Descriptor, type OgEntry, type Report,
 } from "@originals/vh/og";
 import type { JsonObject } from "@originals/vh/json";
+import { didWebvhLogUrl } from "@originals/vh/webvh";
 import { checkAuthorLog, createAuthorDid, DEFAULT_AUTHOR_DOMAIN, type AuthorLogCheck } from "./author-did.js";
 import { readSatEvidence, withResolvedSigner } from "./evidence.js";
-import { checkAddress, fundingAddress, hex, plan, signChain } from "./inscribe.js";
+import { checkAddress, fundingAddress, hex, plan, signChain, sweepTx } from "./inscribe.js";
 import { readKeyFile } from "./keys.js";
 import { anchoringPublication, checkLocalCopy, choosePreview, createAnchoringEntry, createGenesis, describeTransferCheck, disclosure, type AuthorRef } from "./original.js";
 import type { ChainBackend, OrdExplorer } from "./chain.js";
@@ -46,6 +47,12 @@ export interface Ctx {
   io: Io;
   /** Fetch for checking the author's did.jsonl at its URL; tests point it at a local server. */
   fetchAuthorLog?: (url: string) => Promise<string | null>;
+  /**
+   * The highest fee rate (sat/vB) any step may use (`--max-fee-rate`). `prepare` refuses to lock in a
+   * higher rate; `fund` and `broadcast` read the live rate again and stop, before signing or sending,
+   * when it is above this. Unset: no cap.
+   */
+  maxFeeRate?: number;
   /** @internal Lower buyer classification budget for local tests. */
   buyerClassificationVisits?: number;
   /** How long to wait for a condition before giving up, in ms. */
@@ -77,6 +84,8 @@ export interface AnchorState {
   /** Exact validated plan that may resume once the first transaction is submitted. */
   routeApproval?: { plan: string; observation: string };
   broadcast?: Array<{ txid: string; at: string; status: "submitted" | "pending" | "submitted-not-observed" | "confirmed" }>;
+  /** Recovery: the funding was sent back out with `anchor sweep`; this state is finished and never inscribes. */
+  swept?: { txid: string; to: string; amount: string; at: string };
   done?: boolean;
 }
 
@@ -104,6 +113,37 @@ function authorRef(s: AnchorState, ctx: Ctx): AuthorRef {
   return { did: s.author.did, verificationMethod: s.author.verificationMethod, versionId: s.author.versionId, log: s.author.log, signer: keys.assertion };
 }
 
+/** Thrown when a fee rate is above `--max-fee-rate`: nothing was signed or sent. */
+export class FeeRateTooHighError extends Error {
+  constructor(readonly rate: number, readonly max: number, readonly when: string) {
+    super(`STOP: the ${when} fee rate is ${rate} sat/vB, above the limit of ${max} sat/vB; nothing was signed or sent. Run this step again when the rate is lower.`);
+    this.name = "FeeRateTooHighError";
+  }
+}
+
+/** A fee rate that is a positive, finite number; anything else (a missing or malformed estimate) stops the step. */
+export function usableFeeRate(rate: unknown, when: string): number {
+  if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) {
+    throw new Error(`STOP: the ${when} fee rate is not a usable number (${String(rate)}); nothing was signed or sent.`);
+  }
+  return rate;
+}
+
+/** The rate locked in at prepare, refused when above the cap (`when` = "locked"): a state prepared without
+ *  the cap, or under a higher one, must not be signed under this one. */
+function lockedFeeRateWithinCap(ctx: Ctx, locked: number): void {
+  if (ctx.maxFeeRate !== undefined && locked > ctx.maxFeeRate) throw new FeeRateTooHighError(locked, ctx.maxFeeRate, "locked");
+}
+
+/** The live rate, refused when above the cap (`--max-fee-rate`); undefined when there is no cap. */
+async function liveFeeRateWithinCap(ctx: Ctx, when: string): Promise<number | undefined> {
+  if (ctx.maxFeeRate === undefined) return undefined;
+  const live = usableFeeRate(await ctx.chain.feeRate(), when);
+  ctx.io.say(`Live fee rate: ${live} sat/vB (limit ${ctx.maxFeeRate}).`);
+  if (live > ctx.maxFeeRate) throw new FeeRateTooHighError(live, ctx.maxFeeRate, when);
+  return live;
+}
+
 async function until<T>(ctx: Ctx, what: string, f: () => Promise<T | undefined>): Promise<T> {
   const deadline = Date.now() + (ctx.timeoutMs ?? 6 * 3600_000);
   let announced = false;
@@ -121,6 +161,35 @@ async function until<T>(ctx: Ctx, what: string, f: () => Promise<T | undefined>)
 
 // ---------------------------------------------------------------------------
 // Step 1: the author DID
+
+/**
+ * Adopt an author DID that is already published, instead of creating one: fetch its log from `url` (no
+ * redirects), verify it, and require that the key file's assertion key is the key its latest version lists
+ * for assertion, so this key file can sign as that DID. Records the author as resolved. Signs nothing.
+ */
+export async function stepAdoptAuthor(ctx: Ctx, url: string): Promise<AnchorState> {
+  const s = loadState(ctx.stateDir, ctx.network);
+  const fetchLog = ctx.fetchAuthorLog ?? (async (u: string) => { const r = await fetch(u, { redirect: "error" }); return r.status === 200 ? r.text() : null; });
+  const log = await fetchLog(url);
+  if (log === null) throw new Error(`the author log is not served at ${url} (HTTP 200 required)`);
+  let did: string;
+  try { did = (JSON.parse(log.split("\n")[0]) as { state: { id: string } }).state.id; } catch { throw new Error(`${url} is not a did:webvh log`); }
+  const c = await checkAuthorLog(did, log);
+  if (!c.ok) throw new Error(`the author log at ${url} does not verify: ${c.reason}`);
+  if (didWebvhLogUrl(did) !== url) throw new Error(`${did} is served from ${didWebvhLogUrl(did)}, not ${url}`);
+  const head = c.versions[c.versions.length - 1];
+  const { keys, warning } = readKeyFile(ctx.keyFile);
+  if (warning) ctx.io.say(`Warning: ${warning}`);
+  const methods = (head.document.verificationMethod ?? []) as Array<{ id: string; publicKeyMultibase?: string }>;
+  const assertion = new Set((head.document.assertionMethod ?? []) as string[]);
+  const method = methods.find((m) => m.publicKeyMultibase === keys.assertion.publicKeyMultibase && assertion.has(m.id));
+  if (!method) throw new Error(`the key file's assertion key is not an assertion key of ${did}: this key file cannot sign as that author`);
+  if (s.author && s.author.did !== did) throw new Error(`${ctx.stateDir} already signs as ${s.author.did}; use a new state directory`);
+  s.author = { did, url, log, verificationMethod: method.id, versionId: head.versionId, resolved: true };
+  saveState(ctx.stateDir, s);
+  ctx.io.say(`Author DID adopted: ${did} (version ${head.versionId}, key ${method.id}), served at ${url}.`);
+  return s;
+}
 
 export async function stepAuthor(ctx: Ctx, opts: { name: string; domain?: string; wait?: boolean }): Promise<AnchorState> {
   const s = loadState(ctx.stateDir, ctx.network);
@@ -167,8 +236,14 @@ const PLACEHOLDER_SAT = 2_099_999_997_689_999n;
 export async function stepPrepare(ctx: Ctx, opts: { file: string; name?: string; mediaType: string; body?: BodyMode; previewFile?: string; holder: string; feeRate?: number; postage?: bigint }): Promise<AnchorState> {
   const s = loadState(ctx.stateDir, ctx.network);
   if (!s.author?.resolved) throw new Error("the author DID must resolve first (author step)");
+  if (s.swept) throw new Error(`this state's funding was swept (${s.swept.txid}); start a new state directory`);
   if (s.funding) throw new Error("this state is already funded; use a new state directory for another Original");
   checkAddress(opts.holder, ctx.network);
+  // Ordinals wallets receive on taproot; on mainnet any other kind of holder address is refused (bc1q, 1…, 3…
+  // decode fine but are rarely a wallet that tracks the inscribed sat).
+  if (ctx.network === "mainnet" && !/^bc1p/.test(opts.holder)) throw new Error(`the holder ${opts.holder} is not a taproot (bc1p…) address; on mainnet the Original's sat goes only to a taproot ordinals wallet address`);
+  // Stored absolute: fund and broadcast read the file again, possibly from another working directory.
+  opts = { ...opts, file: resolve(opts.file) };
   const bytes = new Uint8Array(readFileSync(opts.file));
   const author = authorRef(s, ctx);
   const choice = await choosePreview({ bytes, mediaType: opts.mediaType, body: opts.body, preview: opts.previewFile ? { bytes: new Uint8Array(readFileSync(opts.previewFile)), mediaType: guessType(opts.previewFile) } : undefined });
@@ -179,7 +254,9 @@ export async function stepPrepare(ctx: Ctx, opts: { file: string; name?: string;
   const probe = await createAnchoringEntry(genesis, { sat: PLACEHOLDER_SAT, network: ctx.network, body: choice.body, preview: choice.preview?.descriptor, author });
   const parts = anchoringPublication([genesis, probe], choice.body === "preview" ? choice.preview!.bytes : choice.body === "full" ? bytes : null);
   const secret = s.reveal ? hex.decode(s.reveal.secretHex) : new Uint8Array(randomBytes(32));
-  const feeRate = opts.feeRate ?? (await ctx.chain.feeRate());
+  const feeRate = usableFeeRate(opts.feeRate ?? (await ctx.chain.feeRate()), opts.feeRate === undefined ? "live" : "requested");
+  // The rate is locked in here: the funding amount and every later signature depend on it.
+  if (ctx.maxFeeRate !== undefined && feeRate > ctx.maxFeeRate) throw new FeeRateTooHighError(feeRate, ctx.maxFeeRate, opts.feeRate === undefined ? "live" : "requested");
   const postage = opts.postage ?? 1_000n;
   const p = plan({ secret, network: ctx.network, envelopes: parts.map((x) => x.envelope), holder: opts.holder, feeRate, postage });
   const funding = fundingAddress(secret, ctx.network);
@@ -205,7 +282,9 @@ function guessType(path: string): string {
 export async function stepFund(ctx: Ctx, opts: { yes?: boolean } = {}): Promise<AnchorState> {
   const s = loadState(ctx.stateDir, ctx.network);
   if (!s.reveal || !s.original || !s.author) throw new Error("run prepare first");
+  if (s.swept) throw new Error(`this state's funding was swept (${s.swept.txid}); start a new state directory`);
   const reveal = s.reveal;
+  lockedFeeRateWithinCap(ctx, reveal.feeRate);
   const want = BigInt(reveal.fundingAmount);
   if (!s.funding) {
     ctx.io.say(`Waiting for ${reveal.fundingAddress} to receive ${want} sats with one confirmation...`);
@@ -227,6 +306,9 @@ export async function stepFund(ctx: Ctx, opts: { yes?: boolean } = {}): Promise<
     s.funding = { txid: utxo.txid, vout: utxo.vout, amount: utxo.value.toString(), sat: sat.toString() };
     saveState(ctx.stateDir, s);
   }
+  // Before anything is signed: the live rate must be within the cap (Brian, 3 December 2026: stop above 10 sat/vB).
+  const live = await liveFeeRateWithinCap(ctx, "live");
+  if (live !== undefined && live > reveal.feeRate) ctx.io.say(`Note: the live rate (${live} sat/vB) is above the rate locked in at prepare (${reveal.feeRate} sat/vB); the inscription may take longer to confirm.`);
   const author = authorRef(s, ctx);
   const sat = BigInt(s.funding.sat);
   ctx.io.say(`Anchoring sat: ${sat} (${btcoDid(ctx.network, sat)}).`);
@@ -257,8 +339,63 @@ function bodyBytes(s: AnchorState, bytes: Uint8Array): Uint8Array | null {
 // ---------------------------------------------------------------------------
 // Step 4: broadcast
 
+/**
+ * The chain, not the local state, decides whether a sweep is safe (a state restored from an early backup has no
+ * record of a commit): every input must be unspent, and nothing may ever have been spent from the funding
+ * address. Fails closed: a backend that cannot answer, or an error, refuses the sweep.
+ */
+async function sweepableOnChain(ctx: Ctx, fundingAddress: string, utxos: Array<{ txid: string; vout: number }>): Promise<void> {
+  const refuse = (why: string) => new Error(`do not sweep: ${why}. Finish with broadcast, or ask`);
+  const chain = ctx.chain;
+  if (!chain.isOutpointUnspent || !chain.addressSpentCount) throw refuse(`this chain backend (${chain.name}) cannot check what was spent from ${fundingAddress}`);
+  for (const u of utxos) {
+    let unspent: boolean;
+    try { unspent = await chain.isOutpointUnspent(u.txid, u.vout); } catch (e) { throw refuse(`whether ${u.txid}:${u.vout} is unspent could not be checked (${(e as Error).message})`); }
+    if (unspent !== true) throw refuse(`${u.txid}:${u.vout} is already spent`);
+  }
+  let spent: number;
+  try { spent = await chain.addressSpentCount(fundingAddress); } catch (e) { throw refuse(`what was spent from ${fundingAddress} could not be checked (${(e as Error).message})`); }
+  if (spent !== 0) throw refuse(`${spent} output(s) were already spent from ${fundingAddress} (a commit was probably broadcast)`);
+}
+
+/**
+ * Recovery (runbook "Recovery"): send what the funding address holds back to `to`, when this state will not be
+ * inscribed: funded then aborted, a short payment, or a sat that is already taken. Refused once a commit was
+ * sent or is seen by the network: then the funds are already on their way to the holder; finish with broadcast.
+ * Without `send` it only shows what it would do. The funding key is never printed.
+ */
+export async function stepSweep(ctx: Ctx, opts: { to: string; feeRate?: number; send?: boolean }): Promise<{ txid: string; amount: bigint; fee: bigint; sent: boolean }> {
+  const s = loadState(ctx.stateDir, ctx.network);
+  if (!s.reveal) throw new Error("nothing to sweep: this state was never prepared, so it has no funding address");
+  if (s.swept) throw new Error(`already swept: ${s.swept.txid}`);
+  const sentAlready = !!s.broadcast?.length || (!!s.signed && (await ctx.chain.txConfirmations(s.signed.txids[0])) !== null);
+  if (sentAlready) throw new Error("a commit from this state was sent; do not sweep. Finish it with broadcast and verify");
+  checkAddress(opts.to, ctx.network);
+  const rate = usableFeeRate(opts.feeRate ?? (await ctx.chain.feeRate()), opts.feeRate === undefined ? "live" : "requested");
+  if (ctx.maxFeeRate !== undefined && rate > ctx.maxFeeRate) throw new FeeRateTooHighError(rate, ctx.maxFeeRate, opts.feeRate === undefined ? "live" : "requested");
+  const utxos = await ctx.chain.utxos(s.reveal.fundingAddress);
+  await sweepableOnChain(ctx, s.reveal.fundingAddress, utxos);
+  const tx = sweepTx({ secret: hex.decode(s.reveal.secretHex), network: ctx.network, inputs: utxos.map((u) => ({ txid: u.txid, vout: u.vout, amount: u.value })), to: opts.to, feeRate: rate });
+  ctx.io.say(`Sweep: ${utxos.length} output(s) at ${s.reveal.fundingAddress}, ${utxos.reduce((a, u) => a + u.value, 0n)} sats in all:`);
+  for (const u of utxos) ctx.io.say(`  ${u.txid}:${u.vout}  ${u.value} sats, ${u.confirmations} conf`);
+  ctx.io.say(`  sends ${tx.amount} sats to ${opts.to}, fee ${tx.fee} sats (${rate} sat/vB, ${tx.vsize} vB); txid ${tx.txid}`);
+  if (!opts.send) {
+    ctx.io.say("Preview only: nothing was sent. Check the destination on your wallet's screen, then run again with --send.");
+    return { txid: tx.txid, amount: tx.amount, fee: tx.fee, sent: false };
+  }
+  if (!(await ctx.io.confirm(`Send ${tx.amount} sats to ${opts.to}? This ends this state: it will never inscribe.`))) throw new Error("stopped: nothing was sent");
+  // Again, right before sending: the chain may have moved while the question was open.
+  await sweepableOnChain(ctx, s.reveal.fundingAddress, utxos);
+  await ctx.chain.broadcast(tx.hex);
+  s.swept = { txid: tx.txid, to: opts.to, amount: tx.amount.toString(), at: new Date().toISOString() };
+  saveState(ctx.stateDir, s);
+  ctx.io.say(`Sent ${tx.txid}.`);
+  return { txid: tx.txid, amount: tx.amount, fee: tx.fee, sent: true };
+}
+
 export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
   const s = loadState(ctx.stateDir, ctx.network);
+  if (s.swept) throw new Error(`this state's funding was swept (${s.swept.txid}); nothing to broadcast. Start a new state directory`);
   if (!s.anchoringEntry || !s.funding || !s.original || !s.reveal) throw new Error("run fund first");
   const original = s.original;
   const entries = [original.genesis, s.anchoringEntry];
@@ -270,6 +407,16 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
     if (!verified.ok) throw new Error(`the local copy does not verify; stopped before broadcast: ${verified.problems.join("; ")}`);
     return anchoringPublication(entries, bodyBytes(s, bytes));
   };
+  // Before the first signature or send: the live rate must be within the cap. Once something was sent, a
+  // re-run only resends those same transactions, so a spike can never strand a commit without its reveal.
+  // A commit the network already holds (state lost after a send) is also a resend, never a new spend.
+  const alreadySent = !!s.broadcast?.length
+    || (ctx.maxFeeRate !== undefined && !!s.signed && (await ctx.chain.txConfirmations(s.signed.txids[0])) !== null);
+  if (!alreadySent) {
+    lockedFeeRateWithinCap(ctx, s.reveal.feeRate);
+    const live = await liveFeeRateWithinCap(ctx, "live");
+    if (live !== undefined && live > s.reveal.feeRate) ctx.io.say(`Note: the live rate (${live} sat/vB) is above the rate locked in at prepare (${s.reveal.feeRate} sat/vB); the inscription may take longer to confirm.`);
+  }
   let parts: ReturnType<typeof anchoringPublication> | undefined;
   if (!s.signed) {
     parts = await readPublication();
@@ -309,6 +456,21 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
     });
     s.routeApproval = { plan: prepared.fingerprint, observation };
     saveState(ctx.stateDir, s);
+  }
+  // Mainnet: a typed yes before the first send of the commit, with what is about to be spent and where the sat
+  // goes. A resend of a route already submitted (a local record, or the network holds the commit) does not ask:
+  // it never creates a new spend. --yes never answers it (the CLI's confirm ignores --yes on mainnet).
+  if (ctx.network === "mainnet" && !s.broadcast?.length && (await ctx.chain.txConfirmations(first)) === null) {
+    const fee = s.signed.fees.reduce((a, f) => a + BigInt(f), 0n);
+    const question = [
+      "Broadcast on mainnet. This is the point of no return: once sent, the inscription is permanent.",
+      `  commit  ${first}`,
+      ...s.signed.txids.slice(1).map((t, i) => `  reveal ${i + 1}/${s.signed!.txids.length - 1}  ${t}`),
+      `  the sat goes to the holder ${s.reveal.holder}`,
+      `  total fee ${fee} sats, postage ${s.signed.postage} sats`,
+      "Send these transactions now?",
+    ].join("\n");
+    if (!(await ctx.io.confirm(question))) throw new Error("stopped before broadcast: nothing was sent");
   }
   // Rebroadcasting the same transactions is a retry, never a re-signed entry (P9.6).
   s.broadcast ??= [];
