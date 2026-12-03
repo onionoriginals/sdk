@@ -16,7 +16,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { randomBytes } from "node:crypto";
 import { basename, join } from "node:path";
 import {
-  OG_LIMITS, OG_METHOD, btcoDid, defaultCheck, listsKey, presentationWarnings, resourceDigest, transferCheck, verifyOriginal,
+  OG_LIMITS, OG_METHOD, btcoDid, buyerTransferResult, listsKey, presentationWarnings, resourceDigest, verifyOriginalForBuyer,
   type BitcoinNetwork, type BodyMode, type Descriptor, type OgEntry, type Report,
 } from "@originals/vh/og";
 import type { JsonObject } from "@originals/vh/json";
@@ -26,11 +26,14 @@ import { checkAddress, fundingAddress, hex, plan, signChain } from "./inscribe.j
 import { readKeyFile } from "./keys.js";
 import { anchoringPublication, checkLocalCopy, choosePreview, createAnchoringEntry, createGenesis, describeTransferCheck, disclosure, type AuthorRef } from "./original.js";
 import type { ChainBackend, OrdExplorer } from "./chain.js";
+import { approveFinalRoute, prepareFinalRoute, readFinalRoute } from "./final-route-review.js";
 
 export interface Io {
   say(line: string): void;
   /** Ask the owner to confirm; false stops the step. */
   confirm(question: string): Promise<boolean>;
+  /** Separate from normal confirmation: never implied by a generic yes option. */
+  confirmRouteWarning?(question: string): Promise<boolean>;
   sleep(ms: number): Promise<void>;
 }
 
@@ -43,6 +46,8 @@ export interface Ctx {
   io: Io;
   /** Fetch for checking the author's did.jsonl at its URL; tests point it at a local server. */
   fetchAuthorLog?: (url: string) => Promise<string | null>;
+  /** @internal Lower buyer classification budget for local tests. */
+  buyerClassificationVisits?: number;
   /** How long to wait for a condition before giving up, in ms. */
   timeoutMs?: number;
   pollMs?: number;
@@ -69,6 +74,8 @@ export interface AnchorState {
   funding?: { txid: string; vout: number; amount: string; sat: string };
   anchoringEntry?: OgEntry;
   signed?: { hex: string[]; txids: string[]; postage: string; fees: string[]; parts: number };
+  /** Exact validated plan that may resume once the first transaction is submitted. */
+  routeApproval?: { plan: string; observation: string };
   broadcast?: Array<{ txid: string; at: string; status: "submitted" | "pending" | "submitted-not-observed" | "confirmed" }>;
   done?: boolean;
 }
@@ -253,9 +260,19 @@ function bodyBytes(s: AnchorState, bytes: Uint8Array): Uint8Array | null {
 export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
   const s = loadState(ctx.stateDir, ctx.network);
   if (!s.anchoringEntry || !s.funding || !s.original || !s.reveal) throw new Error("run fund first");
-  const bytes = new Uint8Array(readFileSync(s.original.file));
+  const original = s.original;
+  const entries = [original.genesis, s.anchoringEntry];
+  const readPublication = async () => {
+    const bytes = new Uint8Array(readFileSync(original.file));
+    if (resourceDigest(bytes) !== original.digest) throw new Error(`${original.file} changed since prepare`);
+    if (!s.author) throw new Error("writer author history unavailable");
+    const verified = await checkLocalCopy(entries, s.author, bytes);
+    if (!verified.ok) throw new Error(`the local copy does not verify; stopped before broadcast: ${verified.problems.join("; ")}`);
+    return anchoringPublication(entries, bodyBytes(s, bytes));
+  };
+  let parts: ReturnType<typeof anchoringPublication> | undefined;
   if (!s.signed) {
-    const parts = anchoringPublication([s.original.genesis, s.anchoringEntry], bodyBytes(s, bytes));
+    parts = await readPublication();
     const chain = signChain({
       secret: hex.decode(s.reveal.secretHex), network: ctx.network, envelopes: parts.map((p) => p.envelope), holder: s.reveal.holder, feeRate: s.reveal.feeRate,
       funding: { txid: s.funding.txid, vout: s.funding.vout, amount: BigInt(s.funding.amount) },
@@ -263,12 +280,46 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
     s.signed = { hex: chain.hex, txids: chain.txids, postage: chain.postage.toString(), fees: chain.fees.map(String), parts: parts.length };
     saveState(ctx.stateDir, s);
   }
+  const route = { network: ctx.network, signed: s.signed, funding: s.funding, reveal: s.reveal, entries };
+  const prepared = prepareFinalRoute(route);
+  const first = s.signed.txids[0];
+  const samePlan = s.routeApproval?.plan === prepared.fingerprint;
+  // A local submission record is not proof the network still sees a commit.
+  // Only an observed exact-plan commit can resume without the original file.
+  const isObserved = (depth: number | null) => depth !== null && depth >= 0;
+  const observedCommit = samePlan && isObserved(await ctx.chain.txConfirmations(first));
+  const requireFreshRouting = () => new Error("the previously observed commit is no longer observed; rerun broadcast for a fresh routing check");
+  if (!observedCommit) {
+    if (s.broadcast?.length && !samePlan) {
+      // P5.13, D24: a route submitted without this version's routing check has unknown routing, so this
+      // version never continues it; finishing it is left to the version that submitted it.
+      throw new Error(s.routeApproval === undefined
+        ? "this anchor's commit was submitted by an earlier SDK version without a final-route check; finish it with that version, or start a new anchor"
+        : "cannot replace a previously submitted route: its saved route approval does not match this route, or was made by an earlier SDK build; finish it with the build that submitted it, or start a new anchor");
+    }
+    parts ??= await readPublication();
+    prepareFinalRoute({ ...route, expectedEnvelopes: parts.map((part) => part.envelope) });
+    const read = () => readFinalRoute(route, prepared, ctx.chain, ctx.ord).catch((error) => {
+      throw new Error(`routing evidence unavailable; stopped before broadcast: ${(error as Error).message}`);
+    });
+    const observation = await approveFinalRoute({
+      read, finalOutpoint: prepared.final,
+      previous: samePlan ? s.routeApproval?.observation : undefined,
+      say: (line) => ctx.io.say(line), confirmWarning: async (question) => (await ctx.io.confirmRouteWarning?.(question)) === true,
+    });
+    s.routeApproval = { plan: prepared.fingerprint, observation };
+    saveState(ctx.stateDir, s);
+  }
   // Rebroadcasting the same transactions is a retry, never a re-signed entry (P9.6).
   s.broadcast ??= [];
   for (let k = 0; k < s.signed.hex.length; k++) {
     const txid = s.signed.txids[k];
     const seen = await ctx.chain.txConfirmations(txid);
+    // A run that skipped full preflight must never issue a first commit write.
+    if (observedCommit && k === 0 && !isObserved(seen)) throw requireFreshRouting();
+    if (seen !== null && seen < 0) throw new Error(`transaction ${txid} conflicts with the current chain; stopped before broadcast`);
     if (seen === null) {
+      if (observedCommit && !isObserved(await ctx.chain.txConfirmations(first))) throw requireFreshRouting();
       try {
         await ctx.chain.broadcast(s.signed.hex[k]);
       } catch (error) {
@@ -278,7 +329,8 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
     }
     const after = await ctx.chain.txConfirmations(txid);
     // P9.18: pending only while the network is seen to hold it; otherwise submitted, not observed.
-    const status = after === null ? "submitted-not-observed" : after > 0 ? "confirmed" : "pending";
+    if (observedCommit && k === 0 && !isObserved(after)) throw requireFreshRouting();
+    const status = after === null || after < 0 ? "submitted-not-observed" : after > 0 ? "confirmed" : "pending";
     const prior = s.broadcast.findIndex((b) => b.txid === txid);
     const record = { txid, at: new Date().toISOString(), status } as const;
     if (prior >= 0) s.broadcast[prior] = record;
@@ -306,6 +358,8 @@ export interface LastRun {
    * null when no holder was observed. It can differ from `revealDestination` once the sat has moved.
    */
   holder: string | null;
+  /** The observed sat output at the same tip, even when no address was decoded. */
+  holderOutpoint: string | null;
   /** The address the final reveal sent the sat to, as configured with `--holder`. */
   revealDestination: string;
   transactions: { funding: string; commit: string; reveals: string[] };
@@ -313,7 +367,8 @@ export interface LastRun {
   tip: { height: number; hash: string };
   ord: string;
   backend: string;
-  report: Report;
+  report: Report | null;
+  transferUnavailable?: "classification-budget-exhausted" | "reverify-report";
   defaultCheck: boolean;
   /** P7.22: the transfer check, on the Original's publication history (at least the transfer depth deep, P14.13), not on the sat transfer. */
   transferCheck: boolean;
@@ -382,7 +437,8 @@ export async function stepVerify(ctx: Ctx, opts: { out?: string; minConfirmation
   // P7.8 (T7-079): the copy kept from an earlier run goes in beside what the host serves now, under its own source.
   const kept = s.author.retained;
   if (kept && kept.log !== served) evidence = withResolvedSigner(evidence, { did: s.author.did, url: kept.source, log: kept.log, obtained: kept.obtained });
-  const report = await verifyOriginal(evidence);
+  const verification = await verifyOriginalForBuyer(evidence, { classificationVisits: ctx.buyerClassificationVisits });
+  const report = verification.status === "available" ? verification.report : null;
   const named = [s.original.genesis, ...(s.anchoringEntry ? [s.anchoringEntry] : [])].map((e) => (e.state.author as { versionId: string }).versionId);
   let publicHost: LastRun["publicHost"] = { url: s.author.url, served: served !== null, verifies: false, reachesNamedVersions: false };
   const warnings: string[] = [];
@@ -403,8 +459,9 @@ export async function stepVerify(ctx: Ctx, opts: { out?: string; minConfirmation
       : `The author log served at ${s.author.url} does not extend the copy kept from ${kept.obtained}; both were supplied to the verifier.`);
   }
   // P9.16 (T9-153): an earlier claim to this Original on another sat that could not be checked.
-  warnings.push(...presentationWarnings(report).map((w) => w.message));
-  const axes = report.axes as Record<string, string>;
+  if (report) warnings.push(...presentationWarnings(report).map((w) => w.message));
+  const buyer = verification.status === "unavailable" ? verification : buyerTransferResult(verification.report);
+  const axes = report?.axes as Record<string, string> | undefined;
   const run: LastRun = {
     command: "originals-og anchor",
     profile: OG_METHOD,
@@ -414,25 +471,27 @@ export async function stepVerify(ctx: Ctx, opts: { out?: string; minConfirmation
     authorUrl: s.author.url,
     sat: s.funding.sat,
     anchoringAlias: btcoDid(ctx.network, sat),
-    holder: report.bitcoin?.holder.address ?? null,
+    holder: report?.bitcoin?.holder.address ?? null,
+    holderOutpoint: report?.bitcoin?.holder.outpoint ?? null,
     revealDestination: s.reveal.holder,
     transactions: { funding: s.funding.txid, commit: signed.txids[0], reveals: signed.txids.slice(1) },
     inscriptions: read.inscriptions.map((i) => ({ id: i.id, height: i.height, txIndex: i.txIndex, inscriptionIndex: i.inscriptionIndex, confirmations: i.confirmations, metaprotocol: i.metaprotocol, contentType: i.contentType, envelopeBytes: i.envelope.length, envelopeDigest: resourceDigest(i.envelope) })),
     tip: evidence.tip!,
     ord: `${read.ordVersion} at ${ctx.ord.base}`,
     backend: ctx.chain.name,
-    report,
-    defaultCheck: defaultCheck(report),
-    transferCheck: transferCheck(report),
+    report: buyer.status === "unavailable" ? null : report,
+    ...(buyer.status === "unavailable" ? { transferUnavailable: buyer.reason } : {}),
+    defaultCheck: verification.defaultPassed,
+    transferCheck: buyer.status === "passes",
     publicHost,
     warnings,
-    passed: axes.outcome === "verified" && axes.bitcoin === "anchored" && axes.state === "current" && transferCheck(report) && publicHost.verifies && publicHost.reachesNamedVersions,
+    passed: axes?.outcome === "verified" && axes.bitcoin === "anchored" && axes.state === "current" && buyer.status === "passes" && publicHost.verifies && publicHost.reachesNamedVersions,
   };
   const out = opts.out ?? join(ctx.stateDir, "last-run.json");
   writeFileSync(out, JSON.stringify(run, null, 2) + "\n");
-  ctx.io.say(`Report: outcome ${axes.outcome}, state ${axes.state}, bitcoin ${axes.bitcoin}, availability ${axes.availability}; holder at the tip ${run.holder ?? "not observed"} (${JSON.stringify(report.bitcoin?.holder.uniqueness)}).`);
-  if (run.holder !== run.revealDestination) ctx.io.say(`The sat is no longer at the reveal destination ${run.revealDestination}: it has moved since the reveal (P9.11).`);
-  ctx.io.say(describeTransferCheck(report));
+  if (axes && report) ctx.io.say(`Report: outcome ${axes.outcome}, state ${axes.state}, bitcoin ${axes.bitcoin}, availability ${axes.availability}; holder at the tip ${run.holder ?? (run.holderOutpoint ? `address unavailable at ${run.holderOutpoint}` : "not observed")} (${JSON.stringify(report.bitcoin?.holder.uniqueness)}).`);
+  if (report && run.holder && run.holder !== run.revealDestination) ctx.io.say(`The sat is no longer at the reveal destination ${run.revealDestination}: it has moved since the reveal (P9.11).`);
+  ctx.io.say(report ? describeTransferCheck(report) : "Transfer check unavailable: the buyer evidence scan did not complete within its local limit. No purchase report was written.");
   ctx.io.say(`Author log at ${publicHost.url}: ${publicHost.served ? (publicHost.verifies && publicHost.reachesNamedVersions ? `served, verifies and reaches the versions the entries name (latest ${publicHost.latestVersionId}); supplied to the verifier as the resolved history` : `served but ${publicHost.verifies ? "does not reach the versions the entries name" : `does not verify (${publicHost.reason ?? "invalid"})`}`) : "not served: the report cannot check the author's signatures (signer-history-missing)"}.`);
   for (const w of warnings) ctx.io.say(`Warning (not part of the report): ${w}`);
   ctx.io.say(`Wrote ${out}. ${run.passed ? "PASS" : "NOT PASSED"}`);

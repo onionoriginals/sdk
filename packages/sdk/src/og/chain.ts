@@ -17,6 +17,8 @@ export interface Utxo {
 export interface ChainBackend {
   readonly name: string;
   utxos(address: string): Promise<Utxo[]>;
+  /** Confirm this exact outpoint is unspent, including pending spends when known. */
+  isOutpointUnspent?(txid: string, vout: number): Promise<boolean>;
   txHex(txid: string): Promise<string>;
   /** Confirmations of a transaction: 0 in the mempool, null when the backend does not see it. */
   txConfirmations(txid: string): Promise<number | null>;
@@ -55,6 +57,10 @@ export class EsploraBackend implements ChainBackend {
   async utxos(address: string): Promise<Utxo[]> {
     const [list, tip] = await Promise.all([this.get(`/address/${address}/utxo`).then((r) => r.json() as Promise<Array<{ txid: string; vout: number; value: number; status: { confirmed: boolean; block_height?: number } }>>), this.tip()]);
     return list.map((u) => ({ txid: u.txid, vout: u.vout, value: BigInt(u.value), confirmations: u.status.confirmed && u.status.block_height ? tip.height - u.status.block_height + 1 : 0 }));
+  }
+  async isOutpointUnspent(txid: string, vout: number): Promise<boolean> {
+    const outspend = await this.get(`/tx/${txid}/outspend/${vout}`).then((r) => r.json()) as { spent?: unknown };
+    return outspend.spent === false;
   }
   txHex = (txid: string) => this.get(`/tx/${txid}/hex`).then((r) => r.text()).then((t) => t.trim());
   async txConfirmations(txid: string): Promise<number | null> {
@@ -103,6 +109,10 @@ export class CoreRpcBackend implements ChainBackend {
     const confirmed = scan.unspents.map((u) => ({ txid: u.txid, vout: u.vout, value: BigInt(Math.round(u.amount * 1e8)), confirmations: height - u.height + 1 }));
     return confirmed;
   }
+  async isOutpointUnspent(txid: string, vout: number): Promise<boolean> {
+    const out = await this.rpc<{ confirmations?: number } | null>("gettxout", [txid, vout, true]);
+    return typeof out?.confirmations === "number" && out.confirmations > 0;
+  }
   txHex = (txid: string) => this.rpc<string>("getrawtransaction", [txid, false]);
   async txConfirmations(txid: string): Promise<number | null> {
     try {
@@ -143,7 +153,7 @@ export class OrdExplorer {
     if (!o.sat_ranges?.length) throw new Error(`ord reports no sat ranges for ${outpoint}: is it indexing sats, and has it reached that block?`);
     return BigInt(o.sat_ranges[0][0]);
   }
-  output = (outpoint: string) => this.json<{ address?: string | null; sat_ranges?: Array<[number, number]> | null; inscriptions?: string[] }>(`/output/${outpoint}`);
+  output = (outpoint: string) => this.json<{ address?: string | null; outpoint?: string; spent?: boolean; sat_ranges?: Array<[number, number]> | null; inscriptions?: string[] | null }>(`/output/${outpoint}`);
   /** Every inscription on a sat, in ord's order. */
   async satInscriptions(sat: bigint | string): Promise<string[]> {
     const out: string[] = [];

@@ -73,7 +73,7 @@ async function main() {
     const chain = vjson('bitcoin/chain.json');
     const vectorRead = vjson('bitcoin/sat-read.json');
     const [part1, part2] = read.inscriptions;
-    let text = JSON.stringify(expected)
+    const text = JSON.stringify(expected)
       .replaceAll(`did:btco:reg:${vectorRead.sat}`, BTCO)
       .replaceAll(e4v.versionId, e4.versionId)
       .replaceAll(chain.inscriptions[0].id, part1.id)
@@ -82,6 +82,8 @@ async function main() {
       .replaceAll(vectorRead.holder.address, holder);
     const want = JSON.parse(text);
     want.evidence.tip = read.evidence.tip;
+    // The final reveal puts the held sat in its single recipient output (vout 0).
+    want.bitcoin.holder.outpoint = `${signed.txids.at(-1)}:0`;
     // The sat-read input is the index read on this chain: its source and digest are chain-dependent.
     want.evidence.inputs = want.evidence.inputs.map((i: { kind: string }) => (i.kind === 'sat-read' ? report.evidence.inputs.find((x) => x.kind === 'sat-read') : i));
     for (const e of want.entries) e.block = part2.height;

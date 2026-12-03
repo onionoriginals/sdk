@@ -5,6 +5,8 @@
 // that host and supplies it to the verifier as the resolved signer history.
 // Run: bun packages/sdk/scripts/og-anchor-regtest.ts [--image] [--keep]
 // Regtest only; nothing outside the temporary directory is written except the run record.
+import assert from 'node:assert/strict';
+import { OrdExplorer } from '../src/og/chain.js';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { generateKeyFile } from '../src/og/keys.js';
@@ -79,12 +81,28 @@ async function main() {
   await mine(1); await ordSync();
   await stepFund(ctx, { yes: true });
 
+  // This ordinary funding output is real to disposable regtest. Simulate only
+  // an unavailable ord response and prove no commit is submitted to Core.
+  const withoutRanges = new OrdExplorer(ord.base, (async (url, init) => {
+    const response = await fetch(url, init);
+    if (!response.ok || !String(url).includes('/output/')) return response;
+    const output = await response.json();
+    return Response.json({ ...output, sat_ranges: null });
+  }) as typeof fetch);
+  await assert.rejects(stepBroadcast({ ...ctx, ord: withoutRanges }), /routing evidence unavailable/);
+  const blocked = loadState(stateDir, 'regtest');
+  assert.equal(blocked.routeApproval, undefined);
+  assert.equal(blocked.broadcast, undefined);
+  assert.equal(await core.txConfirmations(blocked.signed!.txids[0]), null);
+  log('T5-063: incomplete routing stopped before the first commit');
+
+
   // 4. broadcast; 5. verify (each wait mines a block on regtest).
   await stepBroadcast(ctx);
   blocksAfterBroadcast = true;
   const run = await stepVerify(ctx, { out: join(tmp, 'last-run.json') });
-  const record = { gate: 'originals-og anchor on regtest (plan 051)', date: new Date().toISOString().slice(0, 10), bitcoind: bitcoindVersion, ord: ordVersion, image, large, ...run };
-  const out = join(import.meta.dir, `og-anchor-regtest.last-run${image ? '.image' : large ? '.large' : ''}.json`);
+  const record = { gate: 'originals-og anchor on regtest (plan 051)', date: new Date().toISOString().slice(0, 10), bitcoind: bitcoindVersion, ordBinaryVersion: ordVersion, image, large, ...run };
+  const out = process.env.OG_REGTEST_RECEIPT ?? join(import.meta.dir, `og-anchor-regtest.last-run${image ? '.image' : large ? '.large' : ''}.json`);
   writeFileSync(out, JSON.stringify(record, null, 2) + '\n');
   log(run.passed ? 'PASS' : 'FAIL', 'wrote', out);
   if (!run.passed) { console.error(JSON.stringify(run.report, null, 2)); process.exitCode = 1; }

@@ -2,7 +2,7 @@
 // tip (P9.11), kept apart from the reveal destination, and the transfer check depends only on the
 // publications' depth (P7.22, T7-074). Driven through stepVerify with stub chain and ord backends.
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as btc from '@scure/btc-signer';
@@ -11,15 +11,18 @@ import { parseTransaction } from '@originals/vh/og';
 import { generateKeyFile } from '../../../src/og/keys.js';
 import { createAuthorDid } from '../../../src/og/author-did.js';
 import { anchoringPublication, createAnchoringEntry, createGenesis, type AuthorRef } from '../../../src/og/original.js';
-import { scureNetwork, signChain } from '../../../src/og/inscribe.js';
+import { fundingAddress, hex, scureNetwork, signChain } from '../../../src/og/inscribe.js';
 import { authorWarnings, loadState, saveState, stepBroadcast, stepVerify, type AnchorState, type Ctx } from '../../../src/og/anchor.js';
+import { knownSignerSatSharesHolderOutput, matchExpectedPurchaseOutput, readSatEvidence } from '../../../src/og/evidence.js';
+import { buyerCommand, describeBuyerCheck } from '../../../src/og/cli.js';
+import { checkBuyer } from '../../../src/og/buyer.js';
 import type { ChainBackend, OrdExplorer } from '../../../src/og/chain.js';
 
 const addr = (fill: number) => btc.p2tr(schnorr.getPublicKey(new Uint8Array(32).fill(fill)), undefined, scureNetwork('regtest')).address!;
 
 describe('anchoring receipt (P9.11, T7-074)', () => {
   /** An anchored Original read back through stub backends; `served` is what the author's URL returns. */
-  async function receipt(dir: string, served: (log: string) => string | null, ordHeight: () => number = () => 309) {
+  async function receipt(dir: string, served: (log: string) => string | null, ordHeight: () => number = () => 309, observedAddress = true, ordHash: () => string = () => 'f'.repeat(64), satRanges: Array<[number, number]> | null = [[20, 22], [5000, 5002]], sat = 5000n) {
       const keyFile = join(dir, 'keys.json');
       const keys = generateKeyFile(keyFile);
       const a = await createAuthorDid(keys, { path: ['authors', 'receipt'], now: new Date('2026-11-22T00:00:00Z') });
@@ -27,12 +30,12 @@ describe('anchoring receipt (P9.11, T7-074)', () => {
       const bytes = new TextEncoder().encode('# Receipt\n');
       const file = join(dir, 'notes.md');
       await Bun.write(file, bytes);
-      const sat = 5000n;
       const genesis = await createGenesis({ name: 'Receipt', bytes, mediaType: 'text/markdown', network: 'regtest', author });
       const anchoring = await createAnchoringEntry(genesis, { sat, network: 'regtest', body: 'full', author });
       const parts = anchoringPublication([genesis, anchoring], bytes);
       const revealDestination = addr(2);
-      const observedHolder = addr(3);
+      const observedHolder = observedAddress ? addr(3) : null;
+      const holderOutpoint = `${'cd'.repeat(32)}:0`;
       const secret = new Uint8Array(32).fill(9);
       const signed = signChain({ secret, network: 'regtest', envelopes: parts.map((p) => p.envelope), holder: revealDestination, feeRate: 2, funding: { txid: 'ab'.repeat(32), vout: 0, amount: 100_000n } });
       const state: AnchorState = {
@@ -59,10 +62,10 @@ describe('anchoring receipt (P9.11, T7-074)', () => {
       };
       const ids = signed.txids.slice(1).map((t) => `${t}i0`);
       const ord = {
-        base: 'stub-ord', version: async () => '0.29.1', height: async () => ordHeight(), blockhash: async () => 'f'.repeat(64),
+        base: 'stub-ord', version: async () => '0.29.1', height: async () => ordHeight(), blockhash: async () => ordHash(),
         satInscriptions: async () => ids,
-        inscription: async (id: string) => ({ id, height: 300, sat: Number(sat), satpoint: `${'cd'.repeat(32)}:0:0`, metaprotocol: 'og', content_type: id.startsWith(revealTxid) ? 'text/markdown' : null }),
-        output: async () => ({ address: observedHolder }),
+        inscription: async (id: string) => ({ id, height: 300, sat: Number(sat), satpoint: `${holderOutpoint}:${2n + sat - 5000n}`, metaprotocol: 'og', content_type: id.startsWith(revealTxid) ? 'text/markdown' : null }),
+        output: async () => ({ address: observedHolder, outpoint: holderOutpoint, spent: false, inscriptions: ids, sat_ranges: satRanges }),
         firstSat: async () => sat,
       } as unknown as OrdExplorer;
       const said: string[] = [];
@@ -72,19 +75,21 @@ describe('anchoring receipt (P9.11, T7-074)', () => {
         fetchAuthorLog: async () => served(a.log),
       };
       const run = await stepVerify(ctx, { out: join(dir, 'last-run.json') });
-      return { run, said, a, signed, revealTxid, revealDestination, observedHolder, ctx };
+      return { run, said, a, signed, revealTxid, revealDestination, observedHolder, holderOutpoint, ctx };
   }
 
   test('reveal destination A, observed holder B: the run passes and records the two roles distinctly', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'og-receipt-'));
     try {
-      const { run, said, a, signed, revealTxid, revealDestination, observedHolder } = await receipt(dir, (log) => log);
+      const { run, said, a, signed, revealTxid, revealDestination, observedHolder, holderOutpoint } = await receipt(dir, (log) => log);
       // D22: the author's log comes from its URL, supplied as the resolved signer history.
-      expect(run.report.signers).toEqual([expect.objectContaining({ did: a.did, role: 'author', source: a.url, obtained: run.publicHost.obtained, freshness: 'not-established' })]);
+      expect(run.report!.signers).toEqual([expect.objectContaining({ did: a.did, role: 'author', source: a.url, obtained: run.publicHost.obtained, freshness: 'not-established' })]);
       expect(run.publicHost).toMatchObject({ served: true, verifies: true, reachesNamedVersions: true });
       expect(run.warnings).toEqual([]);
       expect(parseTransaction(signed.hex.at(-1)!).txid).toBe(revealTxid);
-      expect(run.report.bitcoin?.holder.address).toBe(observedHolder);
+      expect(run.report!.bitcoin?.holder).toMatchObject({ address: observedHolder, outpoint: holderOutpoint });
+      expect(run.holderOutpoint).toBe(holderOutpoint);
+      expect(run.holderOutpoint).not.toBe(`${revealTxid}:0`);
       expect(run.holder).toBe(observedHolder);
       expect(run.revealDestination).toBe(revealDestination);
       expect(run.holder).not.toBe(run.revealDestination);
@@ -94,6 +99,204 @@ describe('anchoring receipt (P9.11, T7-074)', () => {
       expect(record).toMatchObject({ holder: observedHolder, revealDestination, passed: true });
       expect(said.some((l) => l.includes(`holder at the tip ${observedHolder}`))).toBe(true);
       expect(said.some((l) => l.includes(`no longer at the reveal destination ${revealDestination}`))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('known current output survives when the index has no decodable address', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'og-receipt-no-address-'));
+    try {
+      const { run, said, holderOutpoint } = await receipt(dir, (log) => log, () => 309, false);
+      expect(run.report!.bitcoin?.holder).toMatchObject({ address: null, outpoint: holderOutpoint });
+      expect(run).toMatchObject({ holder: null, holderOutpoint, defaultCheck: true, transferCheck: true, passed: true });
+      expect(said.some((line) => line.includes(`address unavailable at ${holderOutpoint}`))).toBe(true);
+      expect(said.some((line) => line.includes('no longer at the reveal destination'))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('no attributed output when the index cannot establish the sat at the location', async () => {
+    for (const ranges of [null, [[4997, 5000]] as Array<[number, number]>, [[5000, 5004]] as Array<[number, number]>]) {
+      const dir = mkdtempSync(join(tmpdir(), 'og-receipt-unattributed-'));
+      try {
+        // Missing ranges, excluded half-open endpoint, and a range that contains the sat at a different offset.
+        const { run, said } = await receipt(dir, (log) => log, () => 309, true, () => 'f'.repeat(64), ranges);
+        expect(run.report!.bitcoin?.holder).toMatchObject({ address: null, outpoint: null });
+        expect(run).toMatchObject({ holder: null, holderOutpoint: null, defaultCheck: true, transferCheck: true });
+        expect(said.some((line) => line.includes('holder at the tip not observed'))).toBe(true);
+        expect(said.some((line) => line.includes('no longer at the reveal destination'))).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('an output that is spent or lacks read identity is not a current holder', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'og-receipt-output-state-'));
+    try {
+      const { ctx } = await receipt(dir, (log) => log);
+      for (const [label, update] of [
+        ['spent', { spent: true }],
+        ['other-output', { outpoint: `${'ef'.repeat(32)}:0` }],
+        ['unlisted', { inscriptions: [] }],
+      ] as const) {
+        const ord = { ...ctx.ord, output: async (outpoint: string) => ({ ...await ctx.ord.output(outpoint), ...update }) } as OrdExplorer;
+        const run = await stepVerify({ ...ctx, ord }, { out: join(dir, `${label}.json`) });
+        expect(run.report!.bitcoin?.holder).toMatchObject({ address: null, outpoint: null });
+        expect(run.holderOutpoint).toBeNull();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('index record for a different sat is not relabelled as the requested sat', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'og-receipt-sat-identity-'));
+    try {
+      const { ctx } = await receipt(dir, (log) => log);
+      const state = loadState(dir, 'regtest');
+      const ord = {
+        ...ctx.ord,
+        inscription: async (id: string) => ({ ...await ctx.ord.inscription(id), sat: 5001 }),
+      } as OrdExplorer;
+      await expect(readSatEvidence({
+        original: state.original!.genesis.state.id as string, network: 'regtest', sat: 5000n,
+        ord, chain: ctx.chain,
+      })).rejects.toThrow('inconsistent with the requested identity or sat');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('expected purchase output matches only the attributed observation for that sat and tip', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'og-receipt-expected-output-'));
+    try {
+      const { ctx, run, holderOutpoint, revealTxid } = await receipt(dir, (log) => log, () => 309, false);
+      const read = await readSatEvidence({
+        original: run.original, network: 'regtest', sat: 5000n, ord: ctx.ord, chain: ctx.chain,
+      });
+      const expected = { sat: run.anchoringAlias, tip: run.tip, outpoint: holderOutpoint };
+      expect(matchExpectedPurchaseOutput(read.holderObservation, expected)).toEqual({ result: 'matches' });
+      expect(matchExpectedPurchaseOutput(read.holderObservation, { ...expected, outpoint: `${revealTxid}:0` })).toEqual({ result: 'does-not-match', reason: 'different-output' });
+      expect(matchExpectedPurchaseOutput(read.holderObservation, { ...expected, tip: { ...run.tip, height: run.tip.height + 1 } })).toEqual({ result: 'unavailable', reason: 'different-tip' });
+      expect(matchExpectedPurchaseOutput(read.holderObservation, { ...expected, sat: 'did:btco:reg:5001' })).toEqual({ result: 'unavailable', reason: 'different-sat' });
+      expect(matchExpectedPurchaseOutput(read.holderObservation, { ...expected, outpoint: 'not-an-outpoint' })).toEqual({ result: 'unavailable', reason: 'invalid-expected-output' });
+      expect(Object.hasOwn(JSON.parse(JSON.stringify(read)), 'holderObservation')).toBe(false);
+      expect(matchExpectedPurchaseOutput(structuredClone(read.holderObservation), expected)).toEqual({ result: 'unavailable', reason: 'no-attributed-output' });
+      expect(matchExpectedPurchaseOutput(null, expected)).toEqual({ result: 'unavailable', reason: 'no-attributed-output' });
+      expect(run.transferCheck).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('same-output signer predicate accepts only known independently attributed same-tip reads', async () => {
+    const aDir = mkdtempSync(join(tmpdir(), 'og-receipt-anchor-observation-'));
+    const bDir = mkdtempSync(join(tmpdir(), 'og-receipt-signer-observation-'));
+    try {
+      const a = await receipt(aDir, (log) => log);
+      const b = await receipt(bDir, (log) => log, () => 309, true, () => 'f'.repeat(64), [[20, 22], [5000, 5002]], 5001n);
+      const c = await readSatEvidence({ original: a.run.original, network: 'regtest', sat: 5000n, ord: a.ctx.ord, chain: a.ctx.chain });
+      const d = await readSatEvidence({ original: b.run.original, network: 'regtest', sat: 5001n, ord: b.ctx.ord, chain: b.ctx.chain });
+      expect(knownSignerSatSharesHolderOutput(c.holderObservation, b.run.anchoringAlias, d.holderObservation)).toBe(true);
+      expect(knownSignerSatSharesHolderOutput(c.holderObservation, a.run.anchoringAlias, d.holderObservation)).toBe(false);
+      expect(knownSignerSatSharesHolderOutput(c.holderObservation, a.run.anchoringAlias, c.holderObservation)).toBe(false);
+      expect(knownSignerSatSharesHolderOutput(c.holderObservation, b.run.anchoringAlias, null)).toBe(false);
+      const otherTip = { ...b.ctx.ord, blockhash: async () => 'e'.repeat(64) } as OrdExplorer;
+      const stale = await readSatEvidence({ original: b.run.original, network: 'regtest', sat: 5001n, ord: otherTip, chain: b.ctx.chain });
+      expect(knownSignerSatSharesHolderOutput(c.holderObservation, b.run.anchoringAlias, stale.holderObservation)).toBe(false);
+      const elsewhere = `${'ee'.repeat(32)}:0`;
+      const differentOutput = {
+        ...b.ctx.ord,
+        inscription: async (id: string) => ({ ...await b.ctx.ord.inscription(id), satpoint: `${elsewhere}:3` }),
+        output: async () => ({ ...await b.ctx.ord.output(b.holderOutpoint), outpoint: elsewhere }),
+      } as OrdExplorer;
+      const separate = await readSatEvidence({ original: b.run.original, network: 'regtest', sat: 5001n, ord: differentOutput, chain: b.ctx.chain });
+      expect(matchExpectedPurchaseOutput(separate.holderObservation, { sat: b.run.anchoringAlias, tip: b.run.tip, outpoint: elsewhere })).toEqual({ result: 'matches' });
+      expect(knownSignerSatSharesHolderOutput(c.holderObservation, b.run.anchoringAlias, separate.holderObservation)).toBe(false);
+    } finally {
+      rmSync(aDir, { recursive: true, force: true });
+      rmSync(bDir, { recursive: true, force: true });
+    }
+  });
+
+  test('buyer command separates publication history from the exact expected purchase output', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'og-buyer-command-'));
+    try {
+      const { ctx, run, a, holderOutpoint, revealTxid } = await receipt(dir, (log) => log);
+      const suppliedLog = join(dir, 'seller-supplied.jsonl');
+      writeFileSync(suppliedLog, a.log);
+      const flags = new Map<string, string | true>([
+        ['original', run.original], ['sat', run.anchoringAlias], ['expected-outpoint', holderOutpoint],
+        ['signer-logs', suppliedLog], ['json', true],
+      ]);
+      const lines: string[] = [];
+      const backend = () => ({ chain: ctx.chain, ord: ctx.ord });
+      expect(await buyerCommand(flags, (line) => lines.push(line), backend)).toBe(0);
+      expect(JSON.parse(lines[0])).toMatchObject({
+        publicationHistory: { status: 'passes' }, purchaseOutput: { result: 'matches' },
+        report: { evidence: { tip: run.tip }, bitcoin: { holder: { outpoint: holderOutpoint } } }, signerWarnings: [],
+      });
+      flags.set('expected-outpoint', `${revealTxid}:0`);
+      expect(await buyerCommand(flags, (line) => lines.push(line), backend)).toBe(1);
+      expect(JSON.parse(lines[1])).toMatchObject({
+        publicationHistory: { status: 'passes' }, purchaseOutput: { result: 'does-not-match' },
+      });
+      const unavailable = await checkBuyer({
+        original: run.original, sat: run.anchoringAlias, expectedOutpoint: holderOutpoint, ...backend(),
+        signerHistories: [{ kind: 'signer-history', source: 'seller-supplied', bytes: new TextEncoder().encode(a.log) }],
+        verificationOptions: { classificationVisits: 0 },
+      });
+      expect(unavailable).toMatchObject({
+        report: null, defaultPassed: true, publicationHistory: { status: 'unavailable', reason: 'classification-budget-exhausted' },
+        purchaseOutput: { result: 'unavailable' },
+      });
+      expect(describeBuyerCheck(unavailable)).toContain('No purchase report was produced');
+      expect(describeBuyerCheck({
+        ...JSON.parse(lines[0]), signerWarnings: ['did:btco:reg:5001'],
+      })).toContain('signer did:btco:reg:5001 shares the holder output');
+      expect(describeBuyerCheck(JSON.parse(lines[0]))).toContain(`Observed holder output: ${holderOutpoint}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('same-height tip hash movement retries without mixing holder evidence', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'og-receipt-tip-change-'));
+    try {
+      let observations = 0;
+      const { run, said } = await receipt(dir, (log) => log, () => 309, true,
+        () => (observations++ === 0 ? 'e'.repeat(64) : 'f'.repeat(64)));
+      expect(observations).toBeGreaterThanOrEqual(4);
+      expect(run.tip).toEqual({ height: 309, hash: 'f'.repeat(64) });
+      expect(said.some((line) => line.includes('tip moved during the read'))).toBe(true);
+      expect(run.passed).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('buyer budget unavailable keeps the ordinary default verdict without publishing a purchase report', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'og-receipt-budget-'));
+    try {
+      const { ctx } = await receipt(dir, (log) => log);
+      const said: string[] = [];
+      const out = join(dir, 'no-purchase-report.json');
+      const unavailable = await stepVerify({
+        ...ctx,
+        buyerClassificationVisits: 0,
+        io: { ...ctx.io, say: (line) => said.push(line) },
+      }, { out });
+      const expected = {
+        defaultCheck: true, transferCheck: false, transferUnavailable: 'classification-budget-exhausted',
+        report: null, passed: false,
+      };
+      expect(unavailable).toMatchObject(expected);
+      expect(JSON.parse(readFileSync(out, 'utf8'))).toMatchObject(expected);
+      expect(said.some((line) => line.includes('Transfer check unavailable') && line.includes('No purchase report was written'))).toBe(true);
+      expect(said.some((line) => line.startsWith('Report: outcome'))).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -120,9 +323,9 @@ describe('anchoring receipt (P9.11, T7-074)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'og-receipt-'));
     try {
       const { run, a } = await receipt(dir, () => null);
-      expect(run.report.axes).toMatchObject({ outcome: 'incomplete', bitcoin: 'undetermined', identity: 'incomplete' });
-      expect(run.report.diagnostics).toContainEqual(expect.objectContaining({ code: 'signer-history-missing', item: { kind: 'signer', id: a.did } }));
-      expect(run.report.entries.some((e) => e.status === 'accepted')).toBe(false);
+      expect(run.report!.axes).toMatchObject({ outcome: 'incomplete', bitcoin: 'undetermined', identity: 'incomplete' });
+      expect(run.report!.diagnostics).toContainEqual(expect.objectContaining({ code: 'signer-history-missing', item: { kind: 'signer', id: a.did } }));
+      expect(run.report!.entries.some((e) => e.status === 'accepted')).toBe(false);
       expect(run.publicHost).toMatchObject({ served: false, verifies: false });
       expect(run.passed).toBe(false);
     } finally {
@@ -139,8 +342,8 @@ describe('anchoring receipt (P9.11, T7-074)', () => {
       const said: string[] = [];
       const again = await stepVerify({ ...ctx, io: { ...ctx.io, say: (l) => said.push(l) }, fetchAuthorLog: async () => null }, { out: join(dir, 'again.json') });
       // The kept copy is evidence: the anchor still verifies, and the report names it as the source.
-      expect(again.report.axes).toMatchObject({ outcome: 'verified', bitcoin: 'anchored', identity: 'complete' });
-      expect(again.report.signers).toEqual([expect.objectContaining({ did: a.did, source: `retained:${a.url}` })]);
+      expect(again.report!.axes).toMatchObject({ outcome: 'verified', bitcoin: 'anchored', identity: 'complete' });
+      expect(again.report!.signers).toEqual([expect.objectContaining({ did: a.did, source: `retained:${a.url}` })]);
       expect(again.warnings).toEqual([expect.stringContaining('the copy kept from')]);
       // The public host is still checked on its own: not served is not passed.
       expect(again.publicHost.served).toBe(false);
@@ -155,7 +358,7 @@ describe('anchoring receipt (P9.11, T7-074)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'og-receipt-'));
     try {
       const { run } = await receipt(dir, (log) => log.replace('"versionTime":"', '"versionTime":"1'));
-      expect(run.report.axes).toMatchObject({ outcome: 'incomplete', bitcoin: 'undetermined' });
+      expect(run.report!.axes).toMatchObject({ outcome: 'incomplete', bitcoin: 'undetermined' });
       expect(run.publicHost).toMatchObject({ served: true, verifies: false });
       expect(run.passed).toBe(false);
     } finally {
@@ -203,20 +406,39 @@ describe('broadcast (P9.18, P9.6)', () => {
       version: 1, network: 'regtest',
       author: { did: a.did, url: a.url, log: a.log, verificationMethod: a.verificationMethod, versionId: a.versionId, resolved: true },
       original: { file, name: 'Broadcast', mediaType: 'text/markdown', digest: genesis.state.transitions[0].to, size: bytes.length, body: 'full', previewMessage: '', genesis },
-      reveal: { secretHex: '09'.repeat(32), fundingAddress: 'unused', fundingAmount: '100000', holder: addr(2), feeRate: 2, postage: '1000', estimatedParts: 1, estimatedFees: [] },
+      reveal: { secretHex: '09'.repeat(32), fundingAddress: fundingAddress(hex.decode('09'.repeat(32)), 'regtest').address, fundingAmount: '100000', holder: addr(2), feeRate: 2, postage: '1000', estimatedParts: 1, estimatedFees: [] },
       funding: { txid: 'ab'.repeat(32), vout: 0, amount: '100000', sat: '5000' },
       anchoringEntry: anchoring,
     });
     return { dir, keyFile };
   }
   const chainWith = (seen: (txid: string) => number | null, sent: string[]): ChainBackend => ({
-    name: 'stub', utxos: async () => [], feeRate: async () => 2, txHex: async () => '', tip: async () => ({ height: 1, hash: 'h' }), blockTxids: async () => [],
+    name: 'stub', isOutpointUnspent: async () => true, utxos: async () => [{ txid: 'ab'.repeat(32), vout: 0, value: 100000n, confirmations: 1 }], feeRate: async () => 2, txHex: async () => '', tip: async () => ({ height: 1, hash: 'h' }), blockTxids: async () => [],
     txConfirmations: async (txid) => seen(txid),
     broadcast: async (hex) => { sent.push(hex); return parseTransaction(hex).txid; },
   });
   const ctxOf = (dir: string, keyFile: string, chain: ChainBackend, said: string[]): Ctx => ({
-    stateDir: dir, keyFile, network: 'regtest', chain, ord: {} as OrdExplorer, pollMs: 1, timeoutMs: 1_000,
+    stateDir: dir, keyFile, network: 'regtest', chain, ord: {
+      height: async () => 1, blockhash: async () => 'h',
+      output: async (outpoint: string) => ({ outpoint, indexed: true, spent: false, value: 100000, sat_ranges: [[5000, 105000]] }),
+    } as unknown as OrdExplorer, pollMs: 1, timeoutMs: 1_000,
     io: { say: (l) => said.push(l), confirm: async () => true, sleep: async () => {} },
+  });
+
+  test('T5-063: a missing or spent funding observation never attempts submission', async () => {
+    const { dir, keyFile } = await signedState();
+    try {
+      const sent: string[] = [];
+      const chain = chainWith(() => null, sent);
+      await expect(stepBroadcast(ctxOf(dir, keyFile, { ...chain, isOutpointUnspent: async () => false }, []))).rejects.toThrow(/routing evidence unavailable/);
+      expect(sent).toEqual([]);
+      expect(loadState(dir, 'regtest').routeApproval).toBeUndefined();
+      await stepBroadcast(ctxOf(dir, keyFile, chain, []));
+      expect(sent).toHaveLength(2);
+      expect(loadState(dir, 'regtest').routeApproval).toBeDefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('T9-041, T9-111: pending only while the network is seen to hold a transaction; otherwise submitted, not observed', async () => {
@@ -238,6 +460,63 @@ describe('broadcast (P9.18, P9.6)', () => {
     }
   });
 
+  test('an observed exact approved commit recovers the saved reveal without the source media', async () => {
+    const { dir, keyFile } = await signedState();
+    try {
+      const sent: string[] = [];
+      await stepBroadcast(ctxOf(dir, keyFile, chainWith(() => null, sent), []));
+      const state = loadState(dir, 'regtest');
+      const [commit, reveal] = state.signed!.txids;
+      rmSync(state.original!.file);
+      sent.length = 0;
+      await expect(stepBroadcast(ctxOf(dir, keyFile, chainWith(() => null, sent), []))).rejects.toThrow();
+      expect(sent).toEqual([]);
+      await stepBroadcast(ctxOf(dir, keyFile, chainWith((txid) => txid === commit ? 1 : null, sent), []));
+      expect(sent.map((tx) => parseTransaction(tx).txid)).toEqual([reveal]);
+      expect(sent).toEqual([state.signed!.hex[1]]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('if a previously observed commit disappears before resume, no saved bytes are submitted', async () => {
+    const { dir, keyFile } = await signedState();
+    try {
+      const sent: string[] = [];
+      await stepBroadcast(ctxOf(dir, keyFile, chainWith(() => null, sent), []));
+      const state = loadState(dir, 'regtest');
+      const [commit] = state.signed!.txids;
+      rmSync(state.original!.file);
+      sent.length = 0;
+      let observations = 0;
+      const transitioning = chainWith((txid) => txid === commit && observations++ === 0 ? 0 : null, sent);
+      await expect(stepBroadcast(ctxOf(dir, keyFile, transitioning, []))).rejects.toThrow(/fresh routing check/);
+      expect(sent).toEqual([]);
+      expect(loadState(dir, 'regtest').signed).toEqual(state.signed);
+      expect(loadState(dir, 'regtest').routeApproval).toEqual(state.routeApproval);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('P5.13: a commit an earlier version submitted without a route check is never continued', async () => {
+    const { dir, keyFile } = await signedState();
+    try {
+      const sent: string[] = [];
+      await stepBroadcast(ctxOf(dir, keyFile, chainWith(() => null, sent), []));
+      const state = loadState(dir, 'regtest');
+      const [commit] = state.signed!.txids;
+      delete state.routeApproval; // as an earlier SDK version saved it
+      saveState(dir, state);
+      sent.length = 0;
+      await expect(stepBroadcast(ctxOf(dir, keyFile, chainWith((txid) => txid === commit ? 1 : null, sent), [])))
+        .rejects.toThrow(/earlier SDK version without a final-route check/);
+      expect(sent).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('T9-127: a rebroadcast sends the same transactions; no entry is re-signed or rebased', async () => {
     const { dir, keyFile } = await signedState();
     try {
@@ -246,13 +525,16 @@ describe('broadcast (P9.18, P9.6)', () => {
       const signedBefore = loadState(dir, 'regtest').signed!;
       const anchoringBefore = loadState(dir, 'regtest').anchoringEntry;
       const second: string[] = [];
-      await stepBroadcast(ctxOf(dir, keyFile, chainWith(() => null, second), []));
+      const evicted = chainWith(() => null, second);
+      await expect(stepBroadcast(ctxOf(dir, keyFile, { ...evicted, isOutpointUnspent: async () => false }, []))).rejects.toThrow(/routing evidence unavailable/);
+      expect(second).toEqual([]);
+      await stepBroadcast(ctxOf(dir, keyFile, evicted, []));
       expect(second).toEqual(first);
       expect(loadState(dir, 'regtest').signed).toEqual(signedBefore);
       expect(loadState(dir, 'regtest').anchoringEntry).toEqual(anchoringBefore);
       // A transaction the network already holds is not sent again.
       const third: string[] = [];
-      await stepBroadcast(ctxOf(dir, keyFile, chainWith(() => 0, third), []));
+      await stepBroadcast(ctxOf(dir, keyFile, { ...chainWith(() => 0, third), isOutpointUnspent: async () => false }, []));
       expect(third).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });

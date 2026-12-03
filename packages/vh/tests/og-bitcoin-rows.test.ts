@@ -2,7 +2,7 @@
 import { describe, expect, test } from 'bun:test';
 import { encodeCbor } from '../src/originals/cbor.js';
 import {
-  buildPublication, defaultCheck, encodeEnvelope, encodeMetadata, readInscription, resourceDigest, serializeLog, transferCheck, verifyOriginal,
+  buildPublication, defaultCheck, encodeEnvelope, encodeMetadata, readInscription, resourceDigest, serializeLog, transferCheck, verifyOriginal, verifyOriginalForBuyer,
   type OgEntry,
 } from '../src/og/index.js';
 import { anchoring, Chain, history, publication, rawEnvelope } from './helpers/og-chain.js';
@@ -33,7 +33,17 @@ const pub1 = (e: OgEntry, signers?: ReturnType<typeof history>[], body: Uint8Arr
 describe('anchoring (P9.10, P9.16, P9.18)', () => {
   test('T9-011, T9-024, T9-030, T9-075, T9-120: anchored from the local layer; earlier entries existed-by-block; holder provisional; the author log supplied from resolution (D22)', async () => {
     const { w, before, anchor, chain } = await anchoredWorld();
-    const r = await verifyOriginal(chain.evidence(w.did));
+    const evidence = chain.evidence(w.did);
+    const r = await verifyOriginal(evidence);
+    expect(await verifyOriginalForBuyer(evidence, { classificationVisits: 1 })).toEqual({
+      status: "available", report: r, defaultPassed: true,
+    });
+    const unavailable = await verifyOriginalForBuyer(evidence, { classificationVisits: 0 });
+    expect(unavailable).toEqual({
+      status: "unavailable", reason: "classification-budget-exhausted", defaultPassed: true,
+    });
+    expect(JSON.parse(JSON.stringify(unavailable))).toEqual(unavailable);
+    expect("report" in unavailable).toBe(false);
     expect(axes(r)).toMatchObject({ outcome: 'verified', state: 'current', bitcoin: 'anchored', identity: 'complete', offline: 'needs-external' });
     expect(labelOf(r, before)).toMatchObject({ ordering: 'existed-by-block', block: 201 });
     expect(labelOf(r, anchor)).toMatchObject({ ordering: 'chain-ordered', block: 201 });
@@ -62,6 +72,69 @@ describe('anchoring (P9.10, P9.16, P9.18)', () => {
     expect(axes(report).lifecycle).toBe('deactivated');
     expect(defaultCheck(report)).toBe(true);
     expect(transferCheck(report)).toBe(true);
+  });
+
+  test('ordinary holder evidence requires current sat-read shape and agreement with the supplied tip', async () => {
+    const { w, chain } = await anchoredWorld();
+    const evidence = chain.evidence(w.did);
+    const typed = evidence.sats![0];
+    const tip = evidence.tip!;
+    const otherTip = { ...tip, hash: "e".repeat(64) };
+    const fromOtherTip = await verifyOriginal({ ...evidence, sats: [{ ...typed, tip: otherTip }] });
+    expect(fromOtherTip.bitcoin).toBeUndefined();
+    expect(fromOtherTip.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ code: "input-unusable" })]));
+
+    const holder = { address: null, outpoint: `${"a".repeat(64)}:0` };
+    const items = typed.inscriptions.map(({ id, height, txIndex, inscriptionIndex }) => ({
+      id, height, txIndex, inscriptionIndex, confirmations: tip.height - height + 1,
+    }));
+    const wire = (readHolder: unknown, readTip = tip) => ({
+      ...evidence, sats: undefined,
+      inputs: [...evidence.inputs, { kind: "sat-read" as const, source: "test-index", bytes: new TextEncoder().encode(JSON.stringify({
+        network: evidence.network, sat: Number(typed.sat.split(":").at(-1)), complete: true,
+        holder: readHolder, tip: readTip, inscriptions: items,
+      })) }],
+    });
+    expect((await verifyOriginal(wire(holder))).bitcoin?.holder).toMatchObject(holder);
+    expect((await verifyOriginal(wire(null))).bitcoin?.holder).toMatchObject({ address: null, outpoint: null });
+    for (const wrongRead of [wire({ address: "an-address-with-no-output" }), wire(holder, otherTip)]) {
+      const result = await verifyOriginal(wrongRead);
+      expect(result.bitcoin).toBeUndefined();
+      expect(result.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ code: "input-unusable" })]));
+    }
+  });
+
+  test('an admitted same-tip editor read shows current placement without changing the history verdict', async () => {
+    // Ordinary synthetic grant and fixed index observations; there is no transaction or purchase.
+    const w = await World.create();
+    const namedEditor = 'did:btco:reg:45000';
+    await w.entry((entry) => {
+      entry.asset.editors = [{ did: namedEditor, name: true, metadata: false, resource: false }];
+    });
+    await w.entry((entry) => { entry.asset.aliases = [SAT]; entry.asset.body = 'none'; });
+    const chain = new Chain();
+    chain.publish(SAT, anchoring(w, { body: null }));
+    const evidence = chain.evidence(w.did);
+    const anchorRead = { ...evidence.sats![0], tip: evidence.tip! };
+    const signerRead = {
+      sat: namedEditor, index: 'ordinary-editor-position', tip: evidence.tip!,
+      complete: true, inscriptions: [], holder: anchorRead.holder,
+    };
+    const result = await verifyOriginal({ ...evidence, sats: [anchorRead, signerRead] });
+    expect(result.diagnostics.filter(({ code }) => code === "signer-sat-with-holder")).toEqual([
+      expect.objectContaining({ rule: "P5.13", item: { kind: "sat", id: namedEditor } }),
+    ]);
+    expect(defaultCheck(result)).toBe(true);
+    expect(transferCheck(result)).toBe(true);
+    const separate = await verifyOriginal({ ...evidence, sats: [
+      anchorRead, { ...signerRead, holder: { address: null, outpoint: `${"b".repeat(64)}:0` } },
+    ] });
+    expect(separate.diagnostics.some(({ code }) => code === "signer-sat-with-holder")).toBe(false);
+    // P5.13: the warning needs the two holder outpoints only, not the signer sat's full inscription list.
+    const partial = await verifyOriginal({ ...evidence, sats: [anchorRead, { ...signerRead, complete: false }] });
+    expect(partial.diagnostics.filter(({ code }) => code === "signer-sat-with-holder")).toEqual([
+      expect.objectContaining({ rule: "P5.13", item: { kind: "sat", id: namedEditor } }),
+    ]);
   });
 
   test('T9-074: an Originals index trusted through block N establishes uniqueness through N only', async () => {
@@ -817,6 +890,7 @@ describe('anchor absent and depth (P9.5, P7.22)', () => {
     expect((await verifyOriginal(chain.evidence(w.did, { sats: [SAT] }))).bitcoin?.sat).toBe(SAT);
     const r = await verifyOriginal(chain.evidence(w.did));
     expect(r.bitcoin?.sat).toBe(SAT2);
+    expect(r.bitcoin?.undecidedEarlierAnchors).toEqual([]);
     expect(r.bitcoin?.conflictingAnchors).toEqual([{ sat: SAT, inscription: chain.sats.get(SAT)![0].id }]);
     expect(r).not.toHaveProperty('changes');
   });
