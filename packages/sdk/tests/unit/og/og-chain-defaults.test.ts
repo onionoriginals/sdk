@@ -3,6 +3,19 @@ import { describe, expect, test } from 'bun:test';
 import { EsploraBackend, ORD_EXPLORER, OrdExplorer } from '../../../src/og/chain.js';
 import { backendsFrom } from '../../../src/og/cli.js';
 
+test('Esplora requires a usable live estimate for the six-block target', async () => {
+  const backend = (recommended: Response, estimates: Response) => new EsploraBackend('https://example.invalid/api',
+    (async (url: string) => url.endsWith('/fees/recommended') ? recommended : estimates) as typeof fetch);
+  expect(await backend(Response.json({ hourFee: 10 }), new Response(null, { status: 503 })).feeRate()).toBe(10);
+  expect(await backend(new Response(null, { status: 404 }), Response.json({ '6': 4 })).feeRate()).toBe(4);
+  for (const estimates of [{ '3': 9 }, { '6': 0 }, { '6': '2' }, null]) {
+    await expect(backend(new Response(null, { status: 404 }), Response.json(estimates)).feeRate())
+      .rejects.toThrow('no usable live fee estimate for the six-block target');
+  }
+  await expect(backend(Response.json({}), new Response(null, { status: 503 })).feeRate())
+    .rejects.toThrow('no usable live fee estimate for the six-block target');
+});
+
 describe('ord explorer defaults', () => {
   test('mainnet keeps ordinals.com; signet, testnet and regtest need --ord', () => {
     expect(ORD_EXPLORER.mainnet).toBe('https://ordinals.com');

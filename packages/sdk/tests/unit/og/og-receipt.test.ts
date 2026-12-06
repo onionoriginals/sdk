@@ -2,6 +2,7 @@
 // tip (P9.11), kept apart from the reveal destination, and the transfer check depends only on the
 // publications' depth (P7.22, T7-074). Driven through stepVerify with stub chain and ord backends.
 import { describe, expect, test } from 'bun:test';
+import { randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -403,11 +404,12 @@ describe('broadcast (P9.18, P9.6)', () => {
     await Bun.write(file, bytes);
     const genesis = await createGenesis({ name: 'Broadcast', bytes, mediaType: 'text/markdown', network, author });
     const anchoring = await createAnchoringEntry(genesis, { sat: 5000n, network, body: 'full', author });
+    const fundingKey = randomBytes(32);
     saveState(dir, {
       version: 1, network,
       author: { did: a.did, url: a.url, log: a.log, verificationMethod: a.verificationMethod, versionId: a.versionId, resolved: true },
       original: { file, name: 'Broadcast', mediaType: 'text/markdown', digest: genesis.state.transitions[0].to, size: bytes.length, body: 'full', previewMessage: '', genesis },
-      reveal: { secretHex: '09'.repeat(32), fundingAddress: fundingAddress(hex.decode('09'.repeat(32)), network).address, fundingAmount: '100000', holder: addr(2, network), feeRate: 2, postage: '1000', estimatedParts: 1, estimatedFees: [] },
+      reveal: { secretHex: hex.encode(fundingKey), fundingAddress: fundingAddress(fundingKey, network).address, fundingAmount: '100000', holder: addr(2, network), feeRate: 2, postage: '1000', estimatedParts: 1, estimatedFees: [] },
       funding: { txid: 'ab'.repeat(32), vout: 0, amount: '100000', sat: '5000' },
       anchoringEntry: anchoring,
     });
@@ -535,6 +537,12 @@ describe('broadcast (P9.18, P9.6)', () => {
         await expect(main(['anchor', 'fund', '--state', '/nonexistent', '--key', '/nonexistent', '--network', 'mainnet', '--max-fee-rate=10'])).rejects.toThrow('a space, not "="');
         expect(calls).toEqual([]);
       });
+    });
+
+    test('M1a: flag syntax errors omit the supplied value', () => {
+      expect(() => args(['anchor', 'fund', '--rpc-auth=fixture-user:fixture-password'])).toThrow(
+        /^write --rpc-auth <value> \(a space, not "="\)$/,
+      );
     });
 
     test('M1a: an unknown flag is refused (e.g. --max-feerate), and the bare-word value rule is kept', async () => {
@@ -679,13 +687,47 @@ describe('broadcast (P9.18, P9.6)', () => {
       const answer = (body: unknown) => (async () => Response.json(body)) as unknown as typeof fetch;
       expect(await new EsploraBackend('https://x/api', answer({ chain_stats: { spent_txo_count: 1 }, mempool_stats: { spent_txo_count: 2 } })).addressSpentCount('a')).toBe(3);
       expect(await new EsploraBackend('https://x/api', answer({ chain_stats: { spent_txo_count: 0 }, mempool_stats: { spent_txo_count: 0 } })).addressSpentCount('a')).toBe(0);
-      await expect(new EsploraBackend('https://x/api', answer({ chain_stats: {} })).addressSpentCount('a')).rejects.toThrow('no spent_txo_count');
+      for (const [chain, mempool] of [[undefined, 0], [1, -1], [0.5, 0], [0, '0'], [0, Number.MAX_SAFE_INTEGER + 1]]) {
+        const body = { chain_stats: { spent_txo_count: chain }, mempool_stats: { spent_txo_count: mempool } };
+        await expect(new EsploraBackend('https://x/api', answer(body)).addressSpentCount('a')).rejects.toThrow('invalid spent_txo_count');
+      }
+    });
+
+    test('M2: broadcast and sweep cannot spend concurrently from the same address in different state directories', async () => {
+      const { dir, keyFile } = await signedState();
+      const backup = mkdtempSync(join(tmpdir(), 'og-sweep-backup-'));
+      const spent: string[] = [];
+      let release!: () => void;
+      let inBroadcast!: () => void;
+      const waiting = new Promise<void>((resolve) => { inBroadcast = resolve; });
+      const proceed = new Promise<void>((resolve) => { release = resolve; });
+      const chain = chainWith(() => null, spent);
+      let broadcast: Promise<AnchorState> | undefined;
+      try {
+        saveState(backup, loadState(dir, 'regtest'));
+        broadcast = stepBroadcast(ctxOf(dir, keyFile, { ...chain, broadcast: async (bytes) => {
+          inBroadcast();
+          await proceed;
+          return chain.broadcast(bytes);
+        } }, []));
+        await Promise.race([waiting, broadcast]);
+        const swept: string[] = [];
+        await expect(run(backup, keyFile, sweepChain({ sent: swept }), true)).rejects.toThrow('another spending operation');
+        expect(swept).toEqual([]);
+      } finally {
+        release();
+        try { await broadcast; } finally {
+          rmSync(dir, { recursive: true, force: true });
+          rmSync(backup, { recursive: true, force: true });
+        }
+      }
+      expect(spent).toHaveLength(2);
     });
   });
 
-  describe('M3: a typed yes before the first mainnet broadcast; anchor run refused on mainnet', () => {
+  describe('M3: a fresh code before the first mainnet broadcast; anchor run refused on mainnet', () => {
     const mainnetCtx = (dir: string, keyFile: string, sent: string[], confirm: (q: string) => Promise<boolean>): Ctx =>
-      ({ ...ctxOf(dir, keyFile, chainWith(() => null, sent), [], 'mainnet'), maxFeeRate: 10, io: { say: () => {}, confirm, sleep: async () => {} } });
+      ({ ...ctxOf(dir, keyFile, chainWith(() => null, sent), [], 'mainnet'), maxFeeRate: 10, io: { say: () => {}, confirm, confirmBroadcast: confirm, sleep: async () => {} } });
 
     test('M3a: mainnet broadcast answered no sends nothing and records no broadcast', async () => {
       const { dir, keyFile } = await signedState('mainnet');
@@ -699,14 +741,31 @@ describe('broadcast (P9.18, P9.6)', () => {
       }
     });
 
-    test('M3a: the question names the commit txid, every reveal txid, the holder, the total fee and the postage; yes sends', async () => {
+    test('M3a: the prompt shows the complete transaction summary and only the displayed code authorizes the first send', async () => {
       const { dir, keyFile } = await signedState('mainnet');
       try {
         const sent: string[] = [];
         const asked: string[] = [];
-        await stepBroadcast(mainnetCtx(dir, keyFile, sent, async (q) => { asked.push(q); return true; }));
+        const input = Object.assign(new PassThrough(), { isTTY: true });
+        const output = new PassThrough();
+        const answers = confirmations(input, output, { mainnet: true });
+        try {
+          let approve = false;
+          output.on('data', (chunk) => {
+            const code = /Type "([0-9a-f]{6})" to continue/.exec(String(chunk))?.[1];
+            if (code) queueMicrotask(() => input.write(`${approve ? code : 'yes'}\n`));
+          });
+          const ctx = mainnetCtx(dir, keyFile, sent, async (q) => { asked.push(q); return answers.confirmCode(q); });
+          ctx.io.confirm = async () => { throw new Error('ordinary confirmation cannot authorize broadcast'); };
+          await expect(stepBroadcast(ctx)).rejects.toThrow('stopped before broadcast: nothing was sent');
+          expect(sent).toEqual([]);
+          approve = true;
+          await stepBroadcast(ctx);
+        } finally {
+          answers.close();
+        }
         expect(sent).toHaveLength(2);
-        expect(asked).toHaveLength(1);
+        expect(asked).toHaveLength(2);
         const s = loadState(dir, 'mainnet');
         const fee = s.signed!.fees.reduce((a, f) => a + BigInt(f), 0n);
         expect(asked[0]).toContain(`commit  ${s.signed!.txids[0]}`);
@@ -731,9 +790,61 @@ describe('broadcast (P9.18, P9.6)', () => {
         const answers = confirmations(input, new PassThrough(), { mainnet: true });
         input.write('yes\n');
         const sent: string[] = [];
-        await expect(stepBroadcast(mainnetCtx(dir, keyFile, sent, (q) => answers.confirm(q)))).rejects.toThrow('stopped before broadcast: nothing was sent');
+        await expect(stepBroadcast(mainnetCtx(dir, keyFile, sent, (q) => answers.confirmCode(q)))).rejects.toThrow('stopped before broadcast: nothing was sent');
         expect(sent).toEqual([]);
         answers.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M1/M3: first send stops if the live rate rises above the cap during confirmation', async () => {
+      const { dir, keyFile } = await signedState('mainnet');
+      try {
+        const sent: string[] = [];
+        let rate = 10;
+        const ctx = mainnetCtx(dir, keyFile, sent, async () => { rate = 11; return true; });
+        ctx.chain.feeRate = async () => rate;
+        await expect(stepBroadcast(ctx)).rejects.toThrow('live fee rate is 11 sat/vB, above the limit of 10 sat/vB; nothing was sent');
+        expect(sent).toEqual([]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M1/M3: first send stops if the funding spend status or route changes during confirmation', async () => {
+      const { dir, keyFile } = await signedState('mainnet');
+      try {
+        const sent: string[] = [];
+        let spent = false;
+        const ctx = mainnetCtx(dir, keyFile, sent, async () => { spent = true; return true; });
+        ctx.chain.isOutpointUnspent = async () => !spent;
+        await expect(stepBroadcast(ctx)).rejects.toThrow('exact funding spend status unavailable or already spent');
+        spent = false;
+        ctx.io.confirmBroadcast = async () => {
+          ctx.ord.output = async (outpoint: string) => ({ outpoint, indexed: true, spent: false, value: 100000, sat_ranges: [[5000, 5001], [6000, 105999]] });
+          return true;
+        };
+        await expect(stepBroadcast(ctx)).rejects.toThrow('routing changed after confirmation');
+        expect(sent).toEqual([]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M1/M3: a chain-observed mainnet commit resumes without local submission, a fee read, or another prompt', async () => {
+      const { dir, keyFile } = await signedState('mainnet');
+      try {
+        await stepBroadcast(mainnetCtx(dir, keyFile, [], async () => true));
+        const state = loadState(dir, 'mainnet');
+        delete state.broadcast;
+        saveState(dir, state);
+        const sent: string[] = [];
+        const ctx = mainnetCtx(dir, keyFile, sent, async () => { throw new Error('resend should not ask'); });
+        ctx.chain.txConfirmations = async (txid) => txid === state.signed!.txids[0] ? 0 : null;
+        ctx.chain.feeRate = async () => { throw new Error('resend should not check fees'); };
+        await stepBroadcast(ctx);
+        expect(sent).toEqual(state.signed!.hex.slice(1));
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

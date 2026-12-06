@@ -19,7 +19,7 @@ export interface ChainBackend {
   utxos(address: string): Promise<Utxo[]>;
   /** Confirm this exact outpoint is unspent, including pending spends when known. */
   isOutpointUnspent?(txid: string, vout: number): Promise<boolean>;
-  /** How many outputs were ever spent from this address, confirmed or in the mempool (sweep's guard). */
+  /** Outputs spent from this address in the backend's active chain and current mempool. */
   addressSpentCount?(address: string): Promise<number>;
   txHex(txid: string): Promise<string>;
   /** Confirmations of a transaction: 0 in the mempool, null when the backend does not see it. */
@@ -78,7 +78,8 @@ export class EsploraBackend implements ChainBackend {
   async addressSpentCount(address: string): Promise<number> {
     const a = (await this.get(`/address/${address}`).then((r) => r.json())) as { chain_stats?: { spent_txo_count?: unknown }; mempool_stats?: { spent_txo_count?: unknown } };
     const chain = a.chain_stats?.spent_txo_count, mempool = a.mempool_stats?.spent_txo_count;
-    if (typeof chain !== "number" || typeof mempool !== "number") throw new Error(`no spent_txo_count for ${address}`);
+    const valid = (count: unknown): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
+    if (!valid(chain) || !valid(mempool) || !Number.isSafeInteger(chain + mempool)) throw new Error(`invalid spent_txo_count for ${address}`);
     return chain + mempool;
   }
   txHex = (txid: string) => this.get(`/tx/${txid}/hex`).then((r) => r.text()).then((t) => t.trim());
@@ -106,9 +107,21 @@ export class EsploraBackend implements ChainBackend {
     return this.get(`/block/${hash}/txids`).then((r) => r.json() as Promise<string[]>);
   }
   async feeRate(): Promise<number> {
-    const r = await this.fetcher(`${this.base.replace(/\/api$/, "/api/v1")}/fees/recommended`);
-    if (r.ok) return ((await r.json()) as { hourFee: number }).hourFee;
-    return ((await this.get("/fee-estimates").then((x) => x.json())) as Record<string, number>)["6"] ?? 2;
+    const usable = (rate: unknown): rate is number => typeof rate === "number" && Number.isFinite(rate) && rate > 0;
+    const recommended = await this.getRecommendedFees();
+    if (usable(recommended?.hourFee)) return recommended.hourFee;
+    const estimates = await this.get("/fee-estimates").then((r) => r.json()).catch(() => null) as Record<string, unknown> | null;
+    const rate = estimates?.["6"];
+    if (usable(rate)) return rate;
+    throw new Error("STOP: no usable live fee estimate for the six-block target");
+  }
+  private async getRecommendedFees(): Promise<{ hourFee?: unknown } | null> {
+    try {
+      const r = await this.fetcher(`${this.base.replace(/\/api$/, "/api/v1")}/fees/recommended`);
+      return r.ok ? await r.json() as { hourFee?: unknown } : null;
+    } catch {
+      return null;
+    }
   }
 }
 

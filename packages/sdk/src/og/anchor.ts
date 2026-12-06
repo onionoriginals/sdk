@@ -12,8 +12,9 @@
  *              redirects) as the resolved signer history (D22), compute the report from that evidence set, write
  *              last-run.json
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import {
   OG_LIMITS, OG_METHOD, btcoDid, buyerTransferResult, listsKey, presentationWarnings, resourceDigest, verifyOriginalForBuyer,
@@ -35,6 +36,8 @@ export interface Io {
   confirm(question: string): Promise<boolean>;
   /** Separate from normal confirmation: never implied by a generic yes option. */
   confirmRouteWarning?(question: string): Promise<boolean>;
+  /** First mainnet send requires its own confirmation. The CLI asks for a fresh code. */
+  confirmBroadcast?(question: string): Promise<boolean>;
   sleep(ms: number): Promise<void>;
 }
 
@@ -113,34 +116,34 @@ function authorRef(s: AnchorState, ctx: Ctx): AuthorRef {
   return { did: s.author.did, verificationMethod: s.author.verificationMethod, versionId: s.author.versionId, log: s.author.log, signer: keys.assertion };
 }
 
-/** Thrown when a fee rate is above `--max-fee-rate`: nothing was signed or sent. */
+/** Thrown when a fee rate is above `--max-fee-rate`. */
 export class FeeRateTooHighError extends Error {
-  constructor(readonly rate: number, readonly max: number, readonly when: string) {
-    super(`STOP: the ${when} fee rate is ${rate} sat/vB, above the limit of ${max} sat/vB; nothing was signed or sent. Run this step again when the rate is lower.`);
+  constructor(readonly rate: number, readonly max: number, readonly when: string, stop = "nothing was signed or sent") {
+    super(`STOP: the ${when} fee rate is ${rate} sat/vB, above the limit of ${max} sat/vB; ${stop}. Run this step again when the rate is lower.`);
     this.name = "FeeRateTooHighError";
   }
 }
 
 /** A fee rate that is a positive, finite number; anything else (a missing or malformed estimate) stops the step. */
-export function usableFeeRate(rate: unknown, when: string): number {
+export function usableFeeRate(rate: unknown, when: string, stop = "nothing was signed or sent"): number {
   if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) {
-    throw new Error(`STOP: the ${when} fee rate is not a usable number (${String(rate)}); nothing was signed or sent.`);
+    throw new Error(`STOP: the ${when} fee rate is not a usable number (${String(rate)}); ${stop}.`);
   }
   return rate;
 }
 
 /** The rate locked in at prepare, refused when above the cap (`when` = "locked"): a state prepared without
  *  the cap, or under a higher one, must not be signed under this one. */
-function lockedFeeRateWithinCap(ctx: Ctx, locked: number): void {
-  if (ctx.maxFeeRate !== undefined && locked > ctx.maxFeeRate) throw new FeeRateTooHighError(locked, ctx.maxFeeRate, "locked");
+function lockedFeeRateWithinCap(ctx: Ctx, locked: number, stop?: string): void {
+  if (ctx.maxFeeRate !== undefined && locked > ctx.maxFeeRate) throw new FeeRateTooHighError(locked, ctx.maxFeeRate, "locked", stop);
 }
 
 /** The live rate, refused when above the cap (`--max-fee-rate`); undefined when there is no cap. */
-async function liveFeeRateWithinCap(ctx: Ctx, when: string): Promise<number | undefined> {
+async function liveFeeRateWithinCap(ctx: Ctx, when: string, stop?: string): Promise<number | undefined> {
   if (ctx.maxFeeRate === undefined) return undefined;
-  const live = usableFeeRate(await ctx.chain.feeRate(), when);
+  const live = usableFeeRate(await ctx.chain.feeRate(), when, stop);
   ctx.io.say(`Live fee rate: ${live} sat/vB (limit ${ctx.maxFeeRate}).`);
-  if (live > ctx.maxFeeRate) throw new FeeRateTooHighError(live, ctx.maxFeeRate, when);
+  if (live > ctx.maxFeeRate) throw new FeeRateTooHighError(live, ctx.maxFeeRate, when, stop);
   return live;
 }
 
@@ -340,9 +343,8 @@ function bodyBytes(s: AnchorState, bytes: Uint8Array): Uint8Array | null {
 // Step 4: broadcast
 
 /**
- * The chain, not the local state, decides whether a sweep is safe (a state restored from an early backup has no
- * record of a commit): every input must be unspent, and nothing may ever have been spent from the funding
- * address. Fails closed: a backend that cannot answer, or an error, refuses the sweep.
+ * Check both the exact inputs and visible address history. A restored state can predate a commit, and a
+ * backend can miss an evicted commit. A backend that cannot answer refuses the sweep.
  */
 async function sweepableOnChain(ctx: Ctx, fundingAddress: string, utxos: Array<{ txid: string; vout: number }>): Promise<void> {
   const refuse = (why: string) => new Error(`do not sweep: ${why}. Finish with broadcast, or ask`);
@@ -358,14 +360,44 @@ async function sweepableOnChain(ctx: Ctx, fundingAddress: string, utxos: Array<{
   if (spent !== 0) throw refuse(`${spent} output(s) were already spent from ${fundingAddress} (a commit was probably broadcast)`);
 }
 
+/** Serialize sends under the same home directory, including restored state copies. */
+async function withSpendingLock<T>(ctx: Ctx, run: (state: AnchorState) => Promise<T>): Promise<T> {
+  const state = loadState(ctx.stateDir, ctx.network);
+  if (!state.reveal) return run(state);
+  const address = state.reveal.fundingAddress;
+  const identity = createHash("sha256").update(`${ctx.network}:${address.toLowerCase()}`).digest("hex");
+  const lockRoot = join(homedir(), ".originals-og", "spend-locks");
+  mkdirSync(lockRoot, { recursive: true, mode: 0o700 });
+  const lock = join(lockRoot, `${identity}.lock`);
+  try {
+    mkdirSync(lock, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    throw new Error(`another spending operation holds ${lock}. Stop and check for a running writer`, { cause: error });
+  }
+  try {
+    const current = loadState(ctx.stateDir, ctx.network);
+    if (current.reveal?.fundingAddress !== address) throw new Error("funding address changed while starting; run the step again");
+    return await run(current);
+  } finally {
+    rmdirSync(lock);
+  }
+}
+
+type SweepOptions = { to: string; feeRate?: number; send?: boolean };
+
 /**
  * Recovery (runbook "Recovery"): send what the funding address holds back to `to`, when this state will not be
- * inscribed: funded then aborted, a short payment, or a sat that is already taken. Refused once a commit was
- * sent or is seen by the network: then the funds are already on their way to the holder; finish with broadcast.
+ * inscribed: funded then aborted, a short payment, or a sat that is already taken. Refuses recorded submissions
+ * and spends visible to the chain backend.
  * Without `send` it only shows what it would do. The funding key is never printed.
  */
-export async function stepSweep(ctx: Ctx, opts: { to: string; feeRate?: number; send?: boolean }): Promise<{ txid: string; amount: bigint; fee: bigint; sent: boolean }> {
-  const s = loadState(ctx.stateDir, ctx.network);
+export async function stepSweep(ctx: Ctx, opts: SweepOptions): Promise<{ txid: string; amount: bigint; fee: bigint; sent: boolean }> {
+  if (opts.send) return withSpendingLock(ctx, (state) => sweep(ctx, state, opts));
+  return sweep(ctx, loadState(ctx.stateDir, ctx.network), opts);
+}
+
+async function sweep(ctx: Ctx, s: AnchorState, opts: SweepOptions): Promise<{ txid: string; amount: bigint; fee: bigint; sent: boolean }> {
   if (!s.reveal) throw new Error("nothing to sweep: this state was never prepared, so it has no funding address");
   if (s.swept) throw new Error(`already swept: ${s.swept.txid}`);
   const sentAlready = !!s.broadcast?.length || (!!s.signed && (await ctx.chain.txConfirmations(s.signed.txids[0])) !== null);
@@ -394,7 +426,10 @@ export async function stepSweep(ctx: Ctx, opts: { to: string; feeRate?: number; 
 }
 
 export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
-  const s = loadState(ctx.stateDir, ctx.network);
+  return withSpendingLock(ctx, (state) => broadcast(ctx, state));
+}
+
+async function broadcast(ctx: Ctx, s: AnchorState): Promise<AnchorState> {
   if (s.swept) throw new Error(`this state's funding was swept (${s.swept.txid}); nothing to broadcast. Start a new state directory`);
   if (!s.anchoringEntry || !s.funding || !s.original || !s.reveal) throw new Error("run fund first");
   const original = s.original;
@@ -410,8 +445,10 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
   // Before the first signature or send: the live rate must be within the cap. Once something was sent, a
   // re-run only resends those same transactions, so a spike can never strand a commit without its reveal.
   // A commit the network already holds (state lost after a send) is also a resend, never a new spend.
-  const alreadySent = !!s.broadcast?.length
-    || (ctx.maxFeeRate !== undefined && !!s.signed && (await ctx.chain.txConfirmations(s.signed.txids[0])) !== null);
+  const isObserved = (depth: number | null) => depth !== null && depth >= 0;
+  const locallySubmitted = !!s.broadcast?.length;
+  const alreadySent = locallySubmitted
+    || (ctx.maxFeeRate !== undefined && !!s.signed && isObserved(await ctx.chain.txConfirmations(s.signed.txids[0])));
   if (!alreadySent) {
     lockedFeeRateWithinCap(ctx, s.reveal.feeRate);
     const live = await liveFeeRateWithinCap(ctx, "live");
@@ -433,9 +470,11 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
   const samePlan = s.routeApproval?.plan === prepared.fingerprint;
   // A local submission record is not proof the network still sees a commit.
   // Only an observed exact-plan commit can resume without the original file.
-  const isObserved = (depth: number | null) => depth !== null && depth >= 0;
   const observedCommit = samePlan && isObserved(await ctx.chain.txConfirmations(first));
   const requireFreshRouting = () => new Error("the previously observed commit is no longer observed; rerun broadcast for a fresh routing check");
+  const read = () => readFinalRoute(route, prepared, ctx.chain, ctx.ord).catch((error) => {
+    throw new Error(`routing evidence unavailable; stopped before broadcast: ${(error as Error).message}`);
+  });
   if (!observedCommit) {
     if (s.broadcast?.length && !samePlan) {
       // P5.13, D24: a route submitted without this version's routing check has unknown routing, so this
@@ -446,9 +485,6 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
     }
     parts ??= await readPublication();
     prepareFinalRoute({ ...route, expectedEnvelopes: parts.map((part) => part.envelope) });
-    const read = () => readFinalRoute(route, prepared, ctx.chain, ctx.ord).catch((error) => {
-      throw new Error(`routing evidence unavailable; stopped before broadcast: ${(error as Error).message}`);
-    });
     const observation = await approveFinalRoute({
       read, finalOutpoint: prepared.final,
       previous: samePlan ? s.routeApproval?.observation : undefined,
@@ -457,10 +493,9 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
     s.routeApproval = { plan: prepared.fingerprint, observation };
     saveState(ctx.stateDir, s);
   }
-  // Mainnet: a typed yes before the first send of the commit, with what is about to be spent and where the sat
-  // goes. A resend of a route already submitted (a local record, or the network holds the commit) does not ask:
-  // it never creates a new spend. --yes never answers it (the CLI's confirm ignores --yes on mainnet).
-  if (ctx.network === "mainnet" && !s.broadcast?.length && (await ctx.chain.txConfirmations(first)) === null) {
+  // Require fresh consent on mainnet unless this exact plan was submitted or the approved commit is observed.
+  const firstMainnetSend = ctx.network === "mainnet" && !locallySubmitted && !observedCommit;
+  if (firstMainnetSend) {
     const fee = s.signed.fees.reduce((a, f) => a + BigInt(f), 0n);
     const question = [
       "Broadcast on mainnet. This is the point of no return: once sent, the inscription is permanent.",
@@ -470,7 +505,7 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
       `  total fee ${fee} sats, postage ${s.signed.postage} sats`,
       "Send these transactions now?",
     ].join("\n");
-    if (!(await ctx.io.confirm(question))) throw new Error("stopped before broadcast: nothing was sent");
+    if (!(await ctx.io.confirmBroadcast?.(question))) throw new Error("stopped before broadcast: nothing was sent");
   }
   // Rebroadcasting the same transactions is a retry, never a re-signed entry (P9.6).
   s.broadcast ??= [];
@@ -482,6 +517,12 @@ export async function stepBroadcast(ctx: Ctx): Promise<AnchorState> {
     if (seen !== null && seen < 0) throw new Error(`transaction ${txid} conflicts with the current chain; stopped before broadcast`);
     if (seen === null) {
       if (observedCommit && !isObserved(await ctx.chain.txConfirmations(first))) throw requireFreshRouting();
+      if (k === 0 && firstMainnetSend) {
+        lockedFeeRateWithinCap(ctx, s.reveal.feeRate, "nothing was sent");
+        const refreshed = await read();
+        if (refreshed.fingerprint !== s.routeApproval?.observation) throw new Error("routing changed after confirmation; run broadcast again to review the new route");
+        await liveFeeRateWithinCap(ctx, "live", "nothing was sent");
+      }
       try {
         await ctx.chain.broadcast(s.signed.hex[k]);
       } catch (error) {

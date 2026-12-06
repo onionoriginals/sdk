@@ -102,7 +102,8 @@ must stay served for good: verifiers resolve the author from that URL (D22).
 
 Brian: "Use the live fee rate, stop if it's over 10 sat/vB."
 
-- **Where the rate is set.** `prepare` reads the live rate (mempool.space `hourFee`) and locks it in;
+- **Where the rate is set.** `prepare` reads the live rate (mempool.space `hourFee`, or Esplora's
+  six-block estimate if that is unavailable) and locks it in;
   the funding amount and every signature depend on it. Do not pass `--fee-rate`.
 - **The hard stop**, `--max-fee-rate 10` on every step. **On mainnet the CLI requires it**: every
   `anchor` step without it, or with a value that isn't a positive number, stops before any network read.
@@ -113,10 +114,13 @@ Brian: "Use the live fee rate, stop if it's over 10 sat/vB."
     This catches a `$STATE` prepared without the cap or under a higher one. `STOP: the locked fee rate is
     N sat/vB, above the limit …`: nothing is signed; that state cannot be inscribed under this cap, so use
     Recovery.
-  - `fund` then reads the live rate again **before signing**; `broadcast` **before signing or sending**.
+  - `fund` reads the live rate again **before signing**. On the first send, `broadcast` checks before
+    signing and refreshes the live rate and route after confirmation.
   - A stop prints `STOP: the live fee rate is N sat/vB, above the limit of 10 sat/vB; nothing was signed
-    or sent`. Run the same step again later.
-  - A rate that is missing or not a positive number (`STOP: the live fee rate is not a usable number`)
+    or sent`. After the broadcast prompt, signed transactions may already be saved and the stop says
+    `nothing was sent`. Run the same step again later.
+  - A missing or invalid rate (`STOP: no usable live fee estimate for the six-block target` or
+    `STOP: the live fee rate is not a usable number`)
     stops the same way. The cap never fails open: on mainnet it is mandatory, it checks both the locked and
     the live rate, and a misspelt or `=`-style flag is an error.
 - **Rose but still within 10:** `fund` and `broadcast` go ahead at the locked rate, and say so.
@@ -152,16 +156,15 @@ At 846 vB:
 
 Two terminals, on the machine that holds `$AUTHOR_KEYS`. Both use **bash**: run `bash` first in each.
 In an interactive zsh, the `#` comments below are errors unless you `setopt interactive_comments`.
-**Paste one numbered step at a time**, and wait for it to finish. Three steps ask for a typed `yes`:
-- `fund` (step 5): before it signs the anchoring entry.
+**Paste one numbered step at a time**, and wait for it to finish. Three steps ask for confirmation:
+- `fund` (step 5): type `yes` to save the anchoring entry that it signed in memory.
 - `broadcast` (step 6), on mainnet: before the first send. It shows the commit txid, every reveal txid,
-  the holder, the total fee and the postage. A re-run that only resends a route already submitted does not
-  ask.
-- `sweep --send` (Recovery): before it sends.
+  the holder, the total fee, the postage and a fresh confirmation code. Type that code to approve the
+  send. A re-run that only resends a route already submitted skips this prompt.
+- `sweep --send` (Recovery): type `yes` to send the sweep.
 
-Each reads its answer from a real terminal (a TTY). On mainnet they refuse piped input and anything typed
-or pasted before the question appears, so a pasted block that runs past them answers nothing. `--yes`
-never answers them on mainnet.
+Each reads its answer from a real terminal (a TTY). On mainnet piped input and `--yes` cannot confirm
+these prompts. Wait for each question before typing its answer.
 
 **Versions and the commit.**
 - **The commit:** run the exact commit Brian's run sheet pins, the head of #1103 when it was reviewed
@@ -272,9 +275,9 @@ rare sats. After this step, never run `prepare` again and never delete `$STATE`.
 # 5. Fund. Run 2b again first: it must still print OK twice.
 node packages/sdk/scripts/check-author-log.mjs --did "$DID" --version "$VERSION" "$LOG_URL" "$STATE"
 #    Waits for the funding output to confirm once and finds its first sat (refusing one that already
-#    carries an Original). Reads the live rate (stops above 10, signing nothing), checks the local copy,
-#    then prints a summary ending "… sends the sat to <holder>" and ASKS. Compare that <holder> with the
-#    wallet screen again, then type yes. It signs the anchoring entry. Nothing is sent.
+#    carries an Original). Reads the live rate (stops above 10), signs the anchoring entry in memory,
+#    checks the local copy and prints a summary ending "… sends the sat to <holder>". Compare that holder
+#    with the wallet screen again, then type yes to save the signed entry. Nothing is sent.
 caffeinate -i "${OG[@]}" fund "${C[@]}"
 ```
 
@@ -290,9 +293,9 @@ hdiutil create -encryption AES-256 -fs APFS -srcfolder "$STATE" -volname print-1
 #    Checks the locked and the live rate (stops above 10, signing and sending nothing), signs the commit
 #    and reveal (if not yet signed), runs its route check, then ASKS before the first send. It shows
 #    the commit txid, each reveal txid, the holder, the total fee and the postage. Compare the holder with
-#    the wallet screen, then type yes. Anything else stops it: "stopped before broadcast: nothing was sent".
-#    Yes SENDS them: the point of no return. A re-run resends the same signed transactions without
-#    asking; it never re-signs.
+#    the wallet screen, then type the fresh code shown. A wrong code stops before broadcast.
+#    After the code, it checks the route and live rate again before sending. A re-run of a submitted
+#    route resends the same signed transactions without asking or re-signing.
 "${OG[@]}" broadcast "${C[@]}"
 ```
 
@@ -340,16 +343,23 @@ Use this when Print aborts after money was sent to the funding address and befor
 an Original. `anchor sweep` sends everything at the funding address to an address you give. It uses the
 key in `$STATE` and never prints it.
 
-It is refused once a commit was sent or is seen by the network. In that case the funds are already on
-their way to the holder: finish with `broadcast`, and never sweep. **The CLI checks this on the chain
-itself**, not only in `$STATE` (which a restored backup may not show):
-- every output it would spend must be unspent;
-- nothing may ever have been spent from the funding address (`spent_txo_count` 0, confirmed and
-  mempool).
+If a commit was submitted, finish with `broadcast`. `sweep` refuses a recorded submission or any spend
+visible to the backend. It checks `$STATE` and asks the backend to confirm both conditions:
+
+- Every output it would spend must be unspent.
+- The active chain and the backend's current mempool must each show zero outputs spent from the funding address.
 
 It checks both before showing the transaction, and again right before sending. If a check fails or
 cannot be made, it stops: `do not sweep: … Finish with broadcast, or ask`. Keep the manual guard (step 2
 below) as a second check.
+
+A restored backup can predate submission. A commit that dropped out of the backend's mempool can be
+absent from both checks while other nodes still have it. If broadcast ran or its outcome is uncertain,
+stop recovery and resolve that submission first. `broadcast` and `sweep --send` hold the same local
+funding-address lock under the same home directory, including when run from separate state copies.
+Stop writers on other machines and accounts before recovery. An interrupted process can leave a lock
+directory behind. Use the path in the error and remove that empty directory only after confirming all
+writers have stopped and resolving any uncertain submission.
 
 Without `--send` it only shows the transaction. With `--send` it asks first (type yes), sends, and marks
 `$STATE` finished. **`--send` must stay last on the line.** The CLI reads a bare word after a flag as
@@ -364,8 +374,9 @@ that flag's value, so `--send <anything>` is not `--send`, and the command only 
 
 ### The steps
 
-1. **Stop the step that is waiting** (Ctrl-C in Terminal B, e.g. a `fund` waiting on a short
-   payment). Do not delete `$STATE`. If `$STATE` is lost or damaged, first restore it (below).
+1. **Stop all other writers for this funding address.** Stop the step that is waiting (Ctrl-C in
+   Terminal B, e.g. a `fund` waiting on a short payment). Keep `$STATE`. If it is lost or damaged,
+   first restore it (below).
 2. **Guard, before any sweep:** on mempool.space, the funding address must have **no outgoing
    transaction**. If something already spent from it (a commit that was broadcast, or an earlier sweep),
    do not sweep: finish with `broadcast`, or ask. Also open
@@ -401,9 +412,9 @@ that flag's value, so `--send <anything>` is not `--send`, and the command only 
 - Sweep to an **ordinals** (taproot) wallet address. In the wrong-sat case the output carries an
   inscribed sat, and an ordinary wallet could spend it as fee. On mainnet the CLI refuses any
   destination that is not `bc1p…`.
-- The sweep pays the live rate. **`--max-fee-rate 10` (in `$C`) still caps it**: above 10 sat/vB it
-  stops, sending nothing. `--fee-rate N` sets another rate, and it is capped by 10 too. A sweep above
-  10 sat/vB means removing the cap deliberately: ask first.
+- By default, the sweep pays the live rate. **`--max-fee-rate 10` (in `$C`) still caps it**. Above 10
+  sat/vB it stops, sending nothing. `--fee-rate N` sets another rate under the same cap. Mainnet always
+  requires `--max-fee-rate`. Ask Brian before setting a higher cap.
 - **Prefer the sweep for a short payment.** Topping it up also works: send one more output of the
   **full** amount, since `fund` takes the first single output large enough. But once that Print is
   broadcast, `sweep` refuses the state (a commit was sent), so this CLI can no longer move the short
@@ -448,10 +459,10 @@ Then, by what the restored state holds:
 | The author check (2b) prints `STOP` (not 200, a redirect, not the pinned DID or version, doesn't verify, not the log in `$STATE`, or `$STATE` missing) | before `prepare`, and again before `fund` | Don't prepare or fund. Find out what changed the served log, or fix `$STATE`'s path |
 | `author --adopt` says the key file "cannot sign as that author" | step 2 | Wrong key file. Use the one brian-richter was created from (assertion key `z6MktEf9…`). Never create a new author for Print |
 | `stat` does not print 600 | step 0 | `chmod 600 "$AUTHOR_KEYS"` and check who else could have read it |
-| `STOP: the live fee rate is …` or `… is not a usable number` | `prepare`, `fund` or `broadcast` | Nothing was signed or sent. Wait, then run the same step again. Never remove `--max-fee-rate 10` |
+| `STOP: the live fee rate is …`, `… is not a usable number`, or `no usable live fee estimate …` | `prepare`, `fund`, `broadcast` or `sweep` | Nothing was sent. Wait, then run the same step again with `--max-fee-rate 10` |
 | `prepare`'s total isn't what you expected, or more than 30 minutes passed | before step 4 | Don't fund. Re-run `prepare` (Timing rule) |
 | The notice shows the wrong file, title or author | before step 4 | Don't fund. Delete `$STATE`; redo steps 2, 2b, 3 |
-| The holder isn't `bc1p…`, or doesn't match the wallet screen | step 3, step 5's summary | Stop. Before step 4: delete `$STATE`, redo 2, 2b, 3. At step 5: answer no; nothing is signed; ask before going on |
+| The holder isn't `bc1p…`, or doesn't match the wallet screen | step 3, step 5's summary | Stop. Before step 4: delete `$STATE`, redo 2, 2b, 3. At step 5: answer no to discard the in-memory entry and ask before going on |
 | The wallet would spend an output holding inscriptions or rare sats | step 4 | Stop. Coin control: plain bitcoin only |
 | Paid less than printed | `fund` waits | Recovery: sweep, then a new `$STATE` (a top-up leaves the short output stranded; see the Recovery notes) |
 | `fund` refuses the sat (already carries an Original) | `fund` | Recovery (sweep), then a new `$STATE` |

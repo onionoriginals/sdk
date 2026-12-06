@@ -74,7 +74,8 @@ export function args(argv: string[]): { positional: string[]; flags: Map<string,
     const a = argv[i];
     if (a.startsWith("--")) {
       const name = a.slice(2);
-      if (name.includes("=")) throw new Error(`${a}: write --${name.slice(0, name.indexOf("="))} <value> (a space, not "=")`);
+      const equals = name.indexOf("=");
+      if (equals !== -1) throw new Error(`write --${name.slice(0, equals)} <value> (a space, not "=")`);
       if (!KNOWN_FLAGS.has(name)) throw new Error(`unknown flag ${a}`);
       const next = argv[i + 1];
       if (next === undefined || next.startsWith("--")) flags.set(a.slice(2), true);
@@ -151,9 +152,9 @@ export async function main(argv: string[]): Promise<number> {
         if (yes && network !== "mainnet") return true;
         return answers.confirm(q);
       },
-      // D24: never answered by --yes or by anything typed before the warning was shown. A terminal holds
-      // an unfinished line until Enter, so only a code printed with the warning can confirm it.
-      confirmRouteWarning: (q) => answers.confirm(q, { fresh: true, expect: randomBytes(3).toString("hex") }),
+      // D24: the per-prompt code also excludes unfinished lines still held by the terminal driver.
+      confirmRouteWarning: answers.confirmCode,
+      confirmBroadcast: answers.confirmCode,
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     },
     pollMs: Number(flags.get("poll-ms") ?? 15_000),
@@ -268,11 +269,9 @@ export async function aliasCommand(step: string | undefined, flags: Map<string, 
 /**
  * Answers to the command's confirmations, one line each. Lines that arrive while a step is still
  * waiting (for the funding output, say) are kept for the next question, and the end of input is a
- * "no", never an error. On mainnet every answer has to be typed at a terminal after its question is
- * shown: piped input and lines typed ahead are refused, so nothing confirms a mainnet broadcast but a
- * person reading the question. A question asked with `{fresh: true}` (a routing warning, P5.13) gets
- * the same treatment on every network. With `expect`, only that exact text answers it: a code printed
- * with the question cannot have been typed before it, even at a terminal that holds an unfinished line.
+ * "no", never an error. On mainnet we require a terminal and discard already received lines. A question
+ * asked with `{fresh: true}` also discards buffered input on other networks. `confirmCode` uses a fresh
+ * challenge for routing warnings (P5.13) and mainnet broadcast, including on terminals that hold unfinished lines.
  */
 export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }, output: NodeJS.WritableStream, options: { mainnet: boolean }) {
   const rl = createInterface({ input, terminal: false });
@@ -305,23 +304,25 @@ export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }
     waiting?.(null);
     waiting = undefined;
   });
+  async function confirm(question: string, ask: { fresh?: boolean; expect?: string } = {}): Promise<boolean> {
+    if (options.mainnet && !input.isTTY) {
+      output.write(`${question}\nOn mainnet the answer has to be typed at a terminal; standard input is not one, so this is a no.\n`);
+      return false;
+    }
+    if (options.mainnet || ask.fresh) {
+      // Discard whole or partial lines already received before showing the prompt.
+      queued.length = 0;
+      skipPartial = partial;
+    }
+    const expected = ask.expect ?? "yes";
+    output.write(`${question} Type "${expected}" to continue: `);
+    const line = queued.length > 0 ? queued.shift()! : ended ? null : await new Promise<string | null>((r) => { waiting = r; });
+    if (line === null) output.write("\n(no answer: input ended)\n");
+    return line?.trim() === expected;
+  }
   return {
-    async confirm(question: string, ask: { fresh?: boolean; expect?: string } = {}): Promise<boolean> {
-      if (options.mainnet && !input.isTTY) {
-        output.write(`${question}\nOn mainnet the answer has to be typed at a terminal; standard input is not one, so this is a no.\n`);
-        return false;
-      }
-      if (options.mainnet || ask.fresh) {
-        // Typed ahead of the question, whole lines or a partial one: not an answer to it.
-        queued.length = 0;
-        skipPartial = partial;
-      }
-      const expected = ask.expect ?? "yes";
-      output.write(`${question} Type "${expected}" to continue: `);
-      const line = queued.length > 0 ? queued.shift()! : ended ? null : await new Promise<string | null>((r) => { waiting = r; });
-      if (line === null) output.write("\n(no answer: input ended)\n");
-      return line?.trim() === expected;
-    },
+    confirm,
+    confirmCode: (question: string) => confirm(question, { fresh: true, expect: randomBytes(3).toString("hex") }),
     close: () => rl.close(),
   };
 }
