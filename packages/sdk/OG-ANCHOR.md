@@ -66,9 +66,12 @@ anchored or verified. The CLI default stays at 6.
 - Transactions: mempool.space's Esplora API for `--network mainnet`,
   `signet` or `testnet` (`--esplora <url>` to use another), or Bitcoin Core's
   RPC with `--rpc-url` and `--rpc-auth` (regtest).
-- Inscriptions: an ord 0.29.x explorer's JSON API (P9.31): ordinals.com for
-  mainnet, signet.ordinals.com for signet, or `--ord <url>`. It must index
-  sats (`/output/<outpoint>` returns `sat_ranges`).
+- Inscriptions: an ord 0.29.x explorer's JSON API (P9.31). The default is
+  ordinals.com on mainnet; signet and testnet have no public default
+  (signet.ordinals.com and testnet4.ordinals.com no longer resolve), so pass
+  `--ord <url>`. ordinals.com may answer scripts with a Cloudflare challenge;
+  `--ord` overrides it on mainnet too. It must index sats (`ord --index-sats
+  server`, so `/output/<outpoint>` returns `sat_ranges`).
 
 ## What originals.build must serve
 

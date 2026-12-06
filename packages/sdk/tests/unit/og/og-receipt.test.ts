@@ -2,6 +2,7 @@
 // tip (P9.11), kept apart from the reveal destination, and the transfer check depends only on the
 // publications' depth (P7.22, T7-074). Driven through stepVerify with stub chain and ord backends.
 import { describe, expect, test } from 'bun:test';
+import { randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,14 +12,15 @@ import { parseTransaction } from '@originals/vh/og';
 import { generateKeyFile } from '../../../src/og/keys.js';
 import { createAuthorDid } from '../../../src/og/author-did.js';
 import { anchoringPublication, createAnchoringEntry, createGenesis, type AuthorRef } from '../../../src/og/original.js';
-import { fundingAddress, hex, scureNetwork, signChain } from '../../../src/og/inscribe.js';
-import { authorWarnings, loadState, saveState, stepBroadcast, stepVerify, type AnchorState, type Ctx } from '../../../src/og/anchor.js';
+import { fundingAddress, hex, scureNetwork, signChain, sweepTx } from '../../../src/og/inscribe.js';
+import { FeeRateTooHighError, authorWarnings, loadState, saveState, stepBroadcast, stepFund, stepPrepare, stepSweep, stepVerify, type AnchorState, type Ctx } from '../../../src/og/anchor.js';
 import { knownSignerSatSharesHolderOutput, matchExpectedPurchaseOutput, readSatEvidence } from '../../../src/og/evidence.js';
-import { buyerCommand, describeBuyerCheck } from '../../../src/og/cli.js';
+import { args, buyerCommand, confirmations, describeBuyerCheck, main } from '../../../src/og/cli.js';
+import { PassThrough } from 'node:stream';
 import { checkBuyer } from '../../../src/og/buyer.js';
 import type { ChainBackend, OrdExplorer } from '../../../src/og/chain.js';
 
-const addr = (fill: number) => btc.p2tr(schnorr.getPublicKey(new Uint8Array(32).fill(fill)), undefined, scureNetwork('regtest')).address!;
+const addr = (fill: number, network: 'regtest' | 'mainnet' = 'regtest') => btc.p2tr(schnorr.getPublicKey(new Uint8Array(32).fill(fill)), undefined, scureNetwork(network)).address!;
 
 describe('anchoring receipt (P9.11, T7-074)', () => {
   /** An anchored Original read back through stub backends; `served` is what the author's URL returns. */
@@ -391,7 +393,7 @@ describe('author warnings beside the report (D22)', () => {
 });
 
 describe('broadcast (P9.18, P9.6)', () => {
-  async function signedState() {
+  async function signedState(network: 'regtest' | 'mainnet' = 'regtest') {
     const dir = mkdtempSync(join(tmpdir(), 'og-broadcast-'));
     const keyFile = join(dir, 'keys.json');
     const keys = generateKeyFile(keyFile);
@@ -400,13 +402,14 @@ describe('broadcast (P9.18, P9.6)', () => {
     const bytes = new TextEncoder().encode('# Broadcast\n');
     const file = join(dir, 'notes.md');
     await Bun.write(file, bytes);
-    const genesis = await createGenesis({ name: 'Broadcast', bytes, mediaType: 'text/markdown', network: 'regtest', author });
-    const anchoring = await createAnchoringEntry(genesis, { sat: 5000n, network: 'regtest', body: 'full', author });
+    const genesis = await createGenesis({ name: 'Broadcast', bytes, mediaType: 'text/markdown', network, author });
+    const anchoring = await createAnchoringEntry(genesis, { sat: 5000n, network, body: 'full', author });
+    const fundingKey = randomBytes(32);
     saveState(dir, {
-      version: 1, network: 'regtest',
+      version: 1, network,
       author: { did: a.did, url: a.url, log: a.log, verificationMethod: a.verificationMethod, versionId: a.versionId, resolved: true },
       original: { file, name: 'Broadcast', mediaType: 'text/markdown', digest: genesis.state.transitions[0].to, size: bytes.length, body: 'full', previewMessage: '', genesis },
-      reveal: { secretHex: '09'.repeat(32), fundingAddress: fundingAddress(hex.decode('09'.repeat(32)), 'regtest').address, fundingAmount: '100000', holder: addr(2), feeRate: 2, postage: '1000', estimatedParts: 1, estimatedFees: [] },
+      reveal: { secretHex: hex.encode(fundingKey), fundingAddress: fundingAddress(fundingKey, network).address, fundingAmount: '100000', holder: addr(2, network), feeRate: 2, postage: '1000', estimatedParts: 1, estimatedFees: [] },
       funding: { txid: 'ab'.repeat(32), vout: 0, amount: '100000', sat: '5000' },
       anchoringEntry: anchoring,
     });
@@ -417,8 +420,8 @@ describe('broadcast (P9.18, P9.6)', () => {
     txConfirmations: async (txid) => seen(txid),
     broadcast: async (hex) => { sent.push(hex); return parseTransaction(hex).txid; },
   });
-  const ctxOf = (dir: string, keyFile: string, chain: ChainBackend, said: string[]): Ctx => ({
-    stateDir: dir, keyFile, network: 'regtest', chain, ord: {
+  const ctxOf = (dir: string, keyFile: string, chain: ChainBackend, said: string[], network: 'regtest' | 'mainnet' = 'regtest'): Ctx => ({
+    stateDir: dir, keyFile, network, chain, ord: {
       height: async () => 1, blockhash: async () => 'h',
       output: async (outpoint: string) => ({ outpoint, indexed: true, spent: false, value: 100000, sat_ranges: [[5000, 105000]] }),
     } as unknown as OrdExplorer, pollMs: 1, timeoutMs: 1_000,
@@ -515,6 +518,537 @@ describe('broadcast (P9.18, P9.6)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  /** Records every fetch, and fails it: a refusal must come before any network read. */
+  async function withoutNetwork<T>(run: (calls: string[]) => Promise<T>): Promise<T> {
+    const calls: string[] = [];
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (url: unknown) => { calls.push(String(url)); throw new Error('network call in a test'); }) as unknown as typeof fetch;
+    try { return await run(calls); } finally { globalThis.fetch = real; }
+  }
+
+  describe('M1: the fee cap cannot be lost to a typo, is required on mainnet, and covers the locked rate', () => {
+    const capped = (dir: string, keyFile: string, chain: ChainBackend, max = 10): Ctx => ({ ...ctxOf(dir, keyFile, chain, []), maxFeeRate: max });
+
+    test('M1a: --flag=value is refused, not read as an unknown flag that leaves no cap', async () => {
+      expect(() => args(['anchor', 'fund', '--max-fee-rate=10'])).toThrow('write --max-fee-rate <value> (a space, not "=")');
+      await withoutNetwork(async (calls) => {
+        await expect(main(['anchor', 'fund', '--state', '/nonexistent', '--key', '/nonexistent', '--network', 'mainnet', '--max-fee-rate=10'])).rejects.toThrow('a space, not "="');
+        expect(calls).toEqual([]);
+      });
+    });
+
+    test('M1a: flag syntax errors omit the supplied value', () => {
+      expect(() => args(['anchor', 'fund', '--rpc-auth=fixture-user:fixture-password'])).toThrow(
+        /^write --rpc-auth <value> \(a space, not "="\)$/,
+      );
+    });
+
+    test('M1a: an unknown flag is refused (e.g. --max-feerate), and the bare-word value rule is kept', async () => {
+      expect(() => args(['anchor', 'fund', '--max-feerate', '10'])).toThrow('unknown flag --max-feerate');
+      expect(() => args(['anchor', 'fund', '--sned'])).toThrow('unknown flag --sned');
+      const ok = args(['anchor', 'sweep', '--to', 'bc1p', '--send', '--max-fee-rate', '10']);
+      expect(ok.flags.get('send')).toBe(true);
+      expect(ok.flags.get('max-fee-rate')).toBe('10');
+      expect(args(['anchor', 'sweep', '--send', 'x']).flags.get('send')).toBe('x'); // a word after a flag is its value
+    });
+
+    test('M1b: on mainnet every anchor step needs --max-fee-rate (a positive number), refused before any network read', async () => {
+      await withoutNetwork(async (calls) => {
+        for (const step of ['author', 'prepare', 'fund', 'broadcast', 'sweep', 'verify']) {
+          const base = ['anchor', step, '--state', '/nonexistent', '--key', '/nonexistent', '--network', 'mainnet'];
+          await expect(main(base)).rejects.toThrow('--max-fee-rate <sat/vB> is required on mainnet');
+          await expect(main([...base, '--max-fee-rate'])).rejects.toThrow('--max-fee-rate needs a positive number');
+          await expect(main([...base, '--max-fee-rate', '0'])).rejects.toThrow('--max-fee-rate needs a positive number');
+        }
+        expect(calls).toEqual([]);
+      });
+    });
+
+    test('M1c: fund refuses a locked rate above the cap even when the live rate is within it; nothing is signed', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        delete s.anchoringEntry;
+        saveState(dir, { ...s, reveal: { ...s.reveal!, feeRate: 12 } });
+        let reads = 0;
+        const r = stepFund(capped(dir, keyFile, { ...chainWith(() => null, []), feeRate: async () => { reads++; return 3; } }));
+        await expect(r).rejects.toBeInstanceOf(FeeRateTooHighError);
+        await expect(r).rejects.toThrow('the locked fee rate is 12 sat/vB, above the limit of 10 sat/vB');
+        expect(loadState(dir, 'regtest').anchoringEntry).toBeUndefined();
+        expect(reads).toBe(0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M1c: broadcast refuses a locked rate above the cap before the first send; nothing is signed or sent', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        saveState(dir, { ...s, reveal: { ...s.reveal!, feeRate: 12 } });
+        const sent: string[] = [];
+        const r = stepBroadcast(capped(dir, keyFile, { ...chainWith(() => null, sent), feeRate: async () => 3 }));
+        await expect(r).rejects.toThrow('the locked fee rate is 12 sat/vB');
+        expect(sent).toEqual([]);
+        expect(loadState(dir, 'regtest').signed).toBeUndefined();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M1c: a resend after the commit was sent is not blocked by the locked-rate check (never strands a commit)', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const first: string[] = [];
+        await stepBroadcast(capped(dir, keyFile, { ...chainWith(() => null, first), feeRate: async () => 2 }));
+        expect(first).toHaveLength(2);
+        // Locked at 2; a cap of 1 would refuse a first send, but this is a resend of what was already sent.
+        const again: string[] = [];
+        await stepBroadcast(capped(dir, keyFile, { ...chainWith(() => null, again), feeRate: async () => 50 }, 1));
+        expect(again).toEqual(first);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('M2: sweep asks the chain, not the local state, whether the funding was spent', () => {
+    const utxo = { txid: 'ab'.repeat(32), vout: 0, value: 100000n, confirmations: 1 };
+    const sweepChain = (o: { unspent?: ChainBackend['isOutpointUnspent'] | null; spentCount?: ChainBackend['addressSpentCount'] | null; sent?: string[] }): ChainBackend => {
+      const c: ChainBackend = { ...chainWith(() => null, o.sent ?? []), utxos: async () => [utxo], feeRate: async () => 2 };
+      if (o.unspent === null) delete c.isOutpointUnspent; else if (o.unspent) c.isOutpointUnspent = o.unspent;
+      if (o.spentCount === null) delete c.addressSpentCount; else c.addressSpentCount = o.spentCount ?? (async () => 0);
+      return c;
+    };
+    const run = (dir: string, keyFile: string, chain: ChainBackend, send = false) => stepSweep({ ...ctxOf(dir, keyFile, chain, []), maxFeeRate: 10 }, { to: addr(3), send });
+
+    test('M2: refused when an input outpoint is already spent', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const sent: string[] = [];
+        await expect(run(dir, keyFile, sweepChain({ unspent: async () => false, sent }), true)).rejects.toThrow(`do not sweep: ${utxo.txid}:0 is already spent. Finish with broadcast, or ask`);
+        expect(sent).toEqual([]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M2: refused when the funding address has spent outputs, with no local record of a commit (state restored from 3b)', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        expect(s.signed).toBeUndefined();
+        expect(s.broadcast).toBeUndefined();
+        const sent: string[] = [];
+        await expect(run(dir, keyFile, sweepChain({ spentCount: async () => 1, sent }), true)).rejects.toThrow(`do not sweep: 1 output(s) were already spent from ${s.reveal!.fundingAddress}`);
+        expect(sent).toEqual([]);
+        expect(loadState(dir, 'regtest').swept).toBeUndefined();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M2: refused when the spend checks are unavailable or fail (fails closed)', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        await expect(run(dir, keyFile, sweepChain({ unspent: null }))).rejects.toThrow('cannot check what was spent');
+        await expect(run(dir, keyFile, sweepChain({ spentCount: null }))).rejects.toThrow('cannot check what was spent');
+        await expect(run(dir, keyFile, sweepChain({ unspent: async () => { throw new Error('HTTP 503'); } }))).rejects.toThrow('could not be checked (HTTP 503)');
+        await expect(run(dir, keyFile, sweepChain({ spentCount: async () => { throw new Error('HTTP 503'); } }))).rejects.toThrow('could not be checked (HTTP 503)');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M2: allowed when both checks pass; checked again right before sending', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const preview = await run(dir, keyFile, sweepChain({}));
+        expect(preview.sent).toBe(false);
+        // A spend that appears while the question is open stops the send.
+        let checks = 0;
+        const late: string[] = [];
+        await expect(run(dir, keyFile, sweepChain({ spentCount: async () => (checks++ === 0 ? 0 : 1), sent: late }), true)).rejects.toThrow('already spent from');
+        expect(late).toEqual([]);
+        const sent: string[] = [];
+        const done = await run(dir, keyFile, sweepChain({ sent }), true);
+        expect(done.sent).toBe(true);
+        expect(sent).toHaveLength(1);
+        expect(loadState(dir, 'regtest').swept?.txid).toBe(done.txid);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M2: Esplora counts spends from chain_stats and mempool_stats, and fails on a malformed answer', async () => {
+      const { EsploraBackend } = await import('../../../src/og/chain.js');
+      const answer = (body: unknown) => (async () => Response.json(body)) as unknown as typeof fetch;
+      expect(await new EsploraBackend('https://x/api', answer({ chain_stats: { spent_txo_count: 1 }, mempool_stats: { spent_txo_count: 2 } })).addressSpentCount('a')).toBe(3);
+      expect(await new EsploraBackend('https://x/api', answer({ chain_stats: { spent_txo_count: 0 }, mempool_stats: { spent_txo_count: 0 } })).addressSpentCount('a')).toBe(0);
+      for (const [chain, mempool] of [[undefined, 0], [1, -1], [0.5, 0], [0, '0'], [0, Number.MAX_SAFE_INTEGER + 1]]) {
+        const body = { chain_stats: { spent_txo_count: chain }, mempool_stats: { spent_txo_count: mempool } };
+        await expect(new EsploraBackend('https://x/api', answer(body)).addressSpentCount('a')).rejects.toThrow('invalid spent_txo_count');
+      }
+    });
+
+    test('M2: broadcast and sweep cannot spend concurrently from the same address in different state directories', async () => {
+      const { dir, keyFile } = await signedState();
+      const backup = mkdtempSync(join(tmpdir(), 'og-sweep-backup-'));
+      const spent: string[] = [];
+      let release!: () => void;
+      let inBroadcast!: () => void;
+      const waiting = new Promise<void>((resolve) => { inBroadcast = resolve; });
+      const proceed = new Promise<void>((resolve) => { release = resolve; });
+      const chain = chainWith(() => null, spent);
+      let broadcast: Promise<AnchorState> | undefined;
+      try {
+        saveState(backup, loadState(dir, 'regtest'));
+        broadcast = stepBroadcast(ctxOf(dir, keyFile, { ...chain, broadcast: async (bytes) => {
+          inBroadcast();
+          await proceed;
+          return chain.broadcast(bytes);
+        } }, []));
+        await Promise.race([waiting, broadcast]);
+        const swept: string[] = [];
+        await expect(run(backup, keyFile, sweepChain({ sent: swept }), true)).rejects.toThrow('another spending operation');
+        expect(swept).toEqual([]);
+      } finally {
+        release();
+        try { await broadcast; } finally {
+          rmSync(dir, { recursive: true, force: true });
+          rmSync(backup, { recursive: true, force: true });
+        }
+      }
+      expect(spent).toHaveLength(2);
+    });
+  });
+
+  describe('M3: a fresh code before the first mainnet broadcast; anchor run refused on mainnet', () => {
+    const mainnetCtx = (dir: string, keyFile: string, sent: string[], confirm: (q: string) => Promise<boolean>): Ctx =>
+      ({ ...ctxOf(dir, keyFile, chainWith(() => null, sent), [], 'mainnet'), maxFeeRate: 10, io: { say: () => {}, confirm, confirmBroadcast: confirm, sleep: async () => {} } });
+
+    test('M3a: mainnet broadcast answered no sends nothing and records no broadcast', async () => {
+      const { dir, keyFile } = await signedState('mainnet');
+      try {
+        const sent: string[] = [];
+        await expect(stepBroadcast(mainnetCtx(dir, keyFile, sent, async () => false))).rejects.toThrow('stopped before broadcast: nothing was sent');
+        expect(sent).toEqual([]);
+        expect(loadState(dir, 'mainnet').broadcast).toBeUndefined();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M3a: the prompt shows the complete transaction summary and only the displayed code authorizes the first send', async () => {
+      const { dir, keyFile } = await signedState('mainnet');
+      try {
+        const sent: string[] = [];
+        const asked: string[] = [];
+        const input = Object.assign(new PassThrough(), { isTTY: true });
+        const output = new PassThrough();
+        const answers = confirmations(input, output, { mainnet: true });
+        try {
+          let approve = false;
+          output.on('data', (chunk) => {
+            const code = /Type "([0-9a-f]{6})" to continue/.exec(String(chunk))?.[1];
+            if (code) queueMicrotask(() => input.write(`${approve ? code : 'yes'}\n`));
+          });
+          const ctx = mainnetCtx(dir, keyFile, sent, async (q) => { asked.push(q); return answers.confirmCode(q); });
+          ctx.io.confirm = async () => { throw new Error('ordinary confirmation cannot authorize broadcast'); };
+          await expect(stepBroadcast(ctx)).rejects.toThrow('stopped before broadcast: nothing was sent');
+          expect(sent).toEqual([]);
+          approve = true;
+          await stepBroadcast(ctx);
+        } finally {
+          answers.close();
+        }
+        expect(sent).toHaveLength(2);
+        expect(asked).toHaveLength(2);
+        const s = loadState(dir, 'mainnet');
+        const fee = s.signed!.fees.reduce((a, f) => a + BigInt(f), 0n);
+        expect(asked[0]).toContain(`commit  ${s.signed!.txids[0]}`);
+        expect(asked[0]).toContain(`reveal 1/1  ${s.signed!.txids[1]}`);
+        expect(asked[0]).toContain(`the sat goes to the holder ${s.reveal!.holder}`);
+        expect(asked[0]).toContain(`total fee ${fee} sats, postage ${s.signed!.postage} sats`);
+        expect(s.reveal!.holder.startsWith('bc1p')).toBe(true);
+        // A resend of the route already submitted does not ask (it creates no new spend).
+        const again: string[] = [];
+        await stepBroadcast(mainnetCtx(dir, keyFile, again, async () => { throw new Error('asked on a resend'); }));
+        expect(again).toEqual(sent);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M3a: on mainnet, piped (non-TTY) input answers no, through the CLI confirmations', async () => {
+      const { dir, keyFile } = await signedState('mainnet');
+      try {
+        const input = new PassThrough() as PassThrough & { isTTY?: boolean };
+        input.isTTY = false;
+        const answers = confirmations(input, new PassThrough(), { mainnet: true });
+        input.write('yes\n');
+        const sent: string[] = [];
+        await expect(stepBroadcast(mainnetCtx(dir, keyFile, sent, (q) => answers.confirmCode(q)))).rejects.toThrow('stopped before broadcast: nothing was sent');
+        expect(sent).toEqual([]);
+        answers.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M1/M3: first send stops if the live rate rises above the cap during confirmation', async () => {
+      const { dir, keyFile } = await signedState('mainnet');
+      try {
+        const sent: string[] = [];
+        let rate = 10;
+        const ctx = mainnetCtx(dir, keyFile, sent, async () => { rate = 11; return true; });
+        ctx.chain.feeRate = async () => rate;
+        await expect(stepBroadcast(ctx)).rejects.toThrow('live fee rate is 11 sat/vB, above the limit of 10 sat/vB; nothing was sent');
+        expect(sent).toEqual([]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M1/M3: first send stops if the funding spend status or route changes during confirmation', async () => {
+      const { dir, keyFile } = await signedState('mainnet');
+      try {
+        const sent: string[] = [];
+        let spent = false;
+        const ctx = mainnetCtx(dir, keyFile, sent, async () => { spent = true; return true; });
+        ctx.chain.isOutpointUnspent = async () => !spent;
+        await expect(stepBroadcast(ctx)).rejects.toThrow('exact funding spend status unavailable or already spent');
+        spent = false;
+        ctx.io.confirmBroadcast = async () => {
+          ctx.ord.output = async (outpoint: string) => ({ outpoint, indexed: true, spent: false, value: 100000, sat_ranges: [[5000, 5001], [6000, 105999]] });
+          return true;
+        };
+        await expect(stepBroadcast(ctx)).rejects.toThrow('routing changed after confirmation');
+        expect(sent).toEqual([]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M1/M3: a chain-observed mainnet commit resumes without local submission, a fee read, or another prompt', async () => {
+      const { dir, keyFile } = await signedState('mainnet');
+      try {
+        await stepBroadcast(mainnetCtx(dir, keyFile, [], async () => true));
+        const state = loadState(dir, 'mainnet');
+        delete state.broadcast;
+        saveState(dir, state);
+        const sent: string[] = [];
+        const ctx = mainnetCtx(dir, keyFile, sent, async () => { throw new Error('resend should not ask'); });
+        ctx.chain.txConfirmations = async (txid) => txid === state.signed!.txids[0] ? 0 : null;
+        ctx.chain.feeRate = async () => { throw new Error('resend should not check fees'); };
+        await stepBroadcast(ctx);
+        expect(sent).toEqual(state.signed!.hex.slice(1));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('M3b: anchor run --network mainnet is refused before anything runs', async () => {
+      await withoutNetwork(async (calls) => {
+        await expect(main(['anchor', 'run', '--state', '/nonexistent', '--key', '/nonexistent', '--network', 'mainnet', '--max-fee-rate', '10'])).rejects.toThrow('anchor run is refused on mainnet');
+        expect(calls).toEqual([]);
+      });
+    });
+
+    test('M3: off mainnet, broadcast is unchanged: it sends without asking', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const sent: string[] = [];
+        let asked = 0;
+        await stepBroadcast({ ...ctxOf(dir, keyFile, chainWith(() => null, sent), []), io: { say: () => {}, confirm: async () => { asked++; return false; }, sleep: async () => {} } });
+        expect(asked).toBe(0);
+        expect(sent).toHaveLength(2);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('--max-fee-rate: the live rate is checked before anything is signed or sent (stop above the cap)', () => {
+    const capped = (dir: string, keyFile: string, chain: ChainBackend, said: string[], confirm = async () => true): Ctx =>
+      ({ ...ctxOf(dir, keyFile, chain, said), maxFeeRate: 10, io: { say: (l) => said.push(l), confirm, sleep: async () => {} } });
+
+    test('prepare refuses to lock in a live rate above the cap, and saves no funding key', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        saveState(dir, { version: 1, network: 'regtest', author: s.author });
+        const said: string[] = [];
+        const r = stepPrepare(capped(dir, keyFile, { ...chainWith(() => null, []), feeRate: async () => 12 }, said), { file: s.original!.file, mediaType: 'text/markdown', body: 'full', holder: addr(2) });
+        await expect(r).rejects.toBeInstanceOf(FeeRateTooHighError);
+        await expect(r).rejects.toThrow('the live fee rate is 12 sat/vB, above the limit of 10 sat/vB; nothing was signed or sent');
+        expect(loadState(dir, 'regtest').reveal).toBeUndefined();
+        // A rate within the cap is locked in as usual.
+        await stepPrepare(capped(dir, keyFile, { ...chainWith(() => null, []), feeRate: async () => 10 }, said), { file: s.original!.file, mediaType: 'text/markdown', body: 'full', holder: addr(2) });
+        expect(loadState(dir, 'regtest').reveal?.feeRate).toBe(10);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('fund stops before signing the anchoring entry when the live rate is above the cap; nothing is asked or signed', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        delete s.anchoringEntry;
+        saveState(dir, s);
+        let asked = 0;
+        const r = stepFund(capped(dir, keyFile, { ...chainWith(() => null, []), feeRate: async () => 11 }, [], async () => { asked++; return true; }));
+        await expect(r).rejects.toBeInstanceOf(FeeRateTooHighError);
+        expect(asked).toBe(0);
+        expect(loadState(dir, 'regtest').anchoringEntry).toBeUndefined();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('broadcast stops before signing or sending when the live rate is above the cap', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const sent: string[] = [];
+        await expect(stepBroadcast(capped(dir, keyFile, { ...chainWith(() => null, sent), feeRate: async () => 10.5 }, []))).rejects.toBeInstanceOf(FeeRateTooHighError);
+        expect(sent).toEqual([]);
+        expect(loadState(dir, 'regtest').signed).toBeUndefined();
+        expect(loadState(dir, 'regtest').broadcast).toBeUndefined();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('once sent, a rebroadcast of the same transactions goes ahead even if the rate rose: a commit is never stranded', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const first: string[] = [];
+        await stepBroadcast(capped(dir, keyFile, { ...chainWith(() => null, first), feeRate: async () => 3 }, []));
+        expect(first.length).toBeGreaterThan(0);
+        const again: string[] = [];
+        await stepBroadcast(capped(dir, keyFile, { ...chainWith(() => null, again), feeRate: async () => 50 }, []));
+        expect(again).toEqual(first);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('a rate that is not a positive finite number stops prepare, fund and broadcast (the cap never fails open)', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        for (const bad of [undefined, Number.NaN, Infinity, 0, -3, '7']) {
+          const chain = { ...chainWith(() => null, []), feeRate: async () => bad as unknown as number };
+          const sent: string[] = [];
+          await expect(stepBroadcast(capped(dir, keyFile, { ...chain, broadcast: async (h: string) => { sent.push(h); return ''; } }, []))).rejects.toThrow('fee rate is not a usable number');
+          expect(sent).toEqual([]);
+          const fresh = mkdtempSync(join(tmpdir(), 'og-rate-'));
+          try {
+            saveState(fresh, { version: 1, network: 'regtest', author: s.author });
+            // prepare refuses it even with no cap: an unusable estimate is never locked in.
+            await expect(stepPrepare(ctxOf(fresh, keyFile, chain, []), { file: s.original!.file, mediaType: 'text/markdown', body: 'full', holder: addr(2) })).rejects.toThrow('fee rate is not a usable number');
+            expect(loadState(fresh, 'regtest').reveal).toBeUndefined();
+          } finally {
+            rmSync(fresh, { recursive: true, force: true });
+          }
+        }
+        const noEntry = loadState(dir, 'regtest');
+        delete noEntry.anchoringEntry;
+        saveState(dir, noEntry);
+        await expect(stepFund(capped(dir, keyFile, { ...chainWith(() => null, []), feeRate: async () => Number.NaN }, []))).rejects.toThrow('fee rate is not a usable number');
+        expect(loadState(dir, 'regtest').anchoringEntry).toBeUndefined();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('a commit the network already holds is resent even above the cap, though the local send record was lost', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const first: string[] = [];
+        await stepBroadcast(capped(dir, keyFile, { ...chainWith(() => null, first), feeRate: async () => 3 }, []));
+        const s = loadState(dir, 'regtest');
+        delete s.broadcast;
+        saveState(dir, s);
+        let reads = 0;
+        const said: string[] = [];
+        await stepBroadcast(capped(dir, keyFile, { ...chainWith(() => 0, []), feeRate: async () => { reads++; return 50; } }, said));
+        expect(reads).toBe(0);
+        expect(loadState(dir, 'regtest').broadcast?.map((b) => b.status)).toEqual(s.signed!.txids.map(() => 'pending'));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('on mainnet, prepare refuses a holder that is not a taproot (bc1p) address, before anything is saved', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        saveState(dir, { version: 1, network: 'mainnet', author: s.author });
+        const pub = schnorr.getPublicKey(new Uint8Array(32).fill(7));
+        const segwit = btc.p2wpkh(new Uint8Array([2, ...pub]), btc.NETWORK).address!;
+        const ctx = { ...ctxOf(dir, keyFile, chainWith(() => null, []), []), network: 'mainnet' as const };
+        await expect(stepPrepare(ctx, { file: s.original!.file, mediaType: 'text/markdown', body: 'full', holder: segwit, feeRate: 2 })).rejects.toThrow('is not a taproot (bc1p…) address');
+        expect(loadState(dir, 'mainnet').reveal).toBeUndefined();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('a swept state is finished: prepare, fund and broadcast refuse it, and a second sweep too', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        saveState(dir, { ...s, swept: { txid: 'cd'.repeat(32), to: addr(3), amount: '1000', at: '2026-12-03T00:00:00Z' } });
+        const ctx = capped(dir, keyFile, chainWith(() => null, []), []);
+        await expect(stepBroadcast(ctx)).rejects.toThrow('was swept');
+        await expect(stepFund(ctx)).rejects.toThrow('was swept');
+        await expect(stepPrepare(ctx, { file: s.original!.file, mediaType: 'text/markdown', body: 'full', holder: addr(2) })).rejects.toThrow('was swept');
+        await expect(stepSweep(ctx, { to: addr(3) })).rejects.toThrow('already swept');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('on mainnet a sweep goes only to a taproot (bc1p) address', () => {
+      const secret = new Uint8Array(32).fill(9);
+      const inputs = [{ txid: 'ab'.repeat(32), vout: 0, amount: 5000n }];
+      const pub = schnorr.getPublicKey(new Uint8Array(32).fill(7));
+      const segwit = btc.p2wpkh(new Uint8Array([2, ...pub]), btc.NETWORK).address!;
+      const taproot = btc.p2tr(pub, undefined, btc.NETWORK).address!;
+      expect(() => sweepTx({ secret, network: 'mainnet', inputs, to: segwit, feeRate: 2 })).toThrow('not a taproot (bc1p…) address');
+      const ok = sweepTx({ secret, network: 'mainnet', inputs, to: taproot, feeRate: 2 });
+      expect(ok.amount + ok.fee).toBe(5000n);
+      expect(() => sweepTx({ secret, network: 'mainnet', inputs, to: fundingAddress(secret, 'mainnet').address, feeRate: 2 })).toThrow('the funding address itself');
+    });
+
+    test('--fee-rate with no value, or not a positive number, is an error (not Number(true) === 1)', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        const s = loadState(dir, 'regtest');
+        const base = ['anchor', 'prepare', '--state', dir, '--key', keyFile, '--network', 'regtest', '--esplora', 'http://127.0.0.1:9', '--ord', 'http://127.0.0.1:9', '--file', s.original!.file, '--media-type', 'text/markdown', '--holder', addr(2)];
+        for (const tail of [['--fee-rate'], ['--fee-rate', 'abc'], ['--fee-rate', '0']]) {
+          await expect(main([...base, ...tail])).rejects.toThrow('--fee-rate needs a positive number');
+        }
+        await expect(main(['anchor', 'sweep', '--state', dir, '--key', keyFile, '--network', 'regtest', '--esplora', 'http://127.0.0.1:9', '--ord', 'http://127.0.0.1:9', '--to', addr(3), '--fee-rate'])).rejects.toThrow('--fee-rate needs a positive number');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test('without --max-fee-rate nothing changes (no extra rate read)', async () => {
+      const { dir, keyFile } = await signedState();
+      try {
+        let reads = 0;
+        await stepBroadcast(ctxOf(dir, keyFile, { ...chainWith(() => null, []), feeRate: async () => { reads++; return 99; } }, []));
+        expect(reads).toBe(0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 
   test('T9-127: a rebroadcast sends the same transactions; no entry is re-signed or rebased', async () => {
