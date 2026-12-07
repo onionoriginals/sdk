@@ -27,7 +27,7 @@
         "@originals/vh": "^0.5.0",
         "@scure/base": "^2.2.0",
         "@scure/btc-signer": "^2.4.1",
-        "@turnkey/api-key-stamper": "^0.6.7",
+        "@turnkey/api-key-stamper": "^0.6.20",
         "@turnkey/crypto": "^2.10.0",
         "@turnkey/sdk-browser": "^8.8.0",
         "didwebvh-ts": "^3.0.0",
@@ -500,9 +500,9 @@
 
     "@turbo/windows-arm64": ["@turbo/windows-arm64@2.11.13", "", { "os": "win32", "cpu": "arm64" }, "sha512-YdRHWstBUHWt/eChOEM4f9LT0dPiWK5SNgtV77bLCr3JNke9M5E7metqelNYj+tXe36dH0BZrk2CMnFlWqHKng=="],
 
-    "@turnkey/api-key-stamper": ["@turnkey/api-key-stamper@0.6.19", "", { "dependencies": { "@noble/curves": "^1.3.0", "@turnkey/crypto": "2.13.4", "@turnkey/encoding": "0.6.0", "sha256-uint8array": "^0.10.7" } }, "sha512-PGUXp4x3jl7EqUabwrbWwl/fnlOEoyFhAMYAEiqL404UKRrNLK7fn2k9dSBfNXB4ERZ2ZUb6RCXNzRmVyOCj6A=="],
+    "@turnkey/api-key-stamper": ["@turnkey/api-key-stamper@0.6.20", "", { "dependencies": { "@noble/curves": "^1.3.0", "@turnkey/crypto": "2.14.0", "@turnkey/encoding": "0.6.0", "sha256-uint8array": "^0.10.7" } }, "sha512-uPeUh5+7MQu7wDD7pKS0FX/z0C46q1DcqXP68I0baI7HZiSdLKZTnDpQrFyNy2b7AGxgpjfSdtBaAzn5+BVDEg=="],
 
-    "@turnkey/crypto": ["@turnkey/crypto@2.13.4", "", { "dependencies": { "@noble/ciphers": "1.3.0", "@noble/curves": "1.9.0", "@noble/hashes": "1.8.0", "@peculiar/x509": "1.12.3", "@turnkey/encoding": "0.6.0", "@turnkey/sdk-types": "1.12.0", "borsh": "2.0.0", "cbor-js": "0.1.0" } }, "sha512-0zYFQuXQ6hxiok3XnzhpKEnQyDkSIIVJuddFtSXDN+CdyhTo/AsNDfndaNJNm4JH2+XKZyw3H2eaW93o885L7w=="],
+    "@turnkey/crypto": ["@turnkey/crypto@2.14.0", "", { "dependencies": { "@noble/ciphers": "1.3.0", "@noble/curves": "1.9.0", "@noble/hashes": "1.8.0", "@peculiar/x509": "1.12.3", "@turnkey/encoding": "0.6.0", "@turnkey/sdk-types": "1.13.0", "borsh": "2.0.0", "cbor-js": "0.1.0" } }, "sha512-P+jSiV9xQqJqS+vG2OzpxWmVKDUWYui1x40xOsUhMFSdVQlC/v72+EslNOTguDreO8RniNgWXv6QrJ3mRCCZ+w=="],
 
     "@turnkey/encoding": ["@turnkey/encoding@0.6.0", "", { "dependencies": { "bs58": "6.0.0", "bs58check": "4.0.0" } }, "sha512-IC8qXvy36+iGAeiaVIuJvB35uU2Ld/RAWI/DRTKS+ttBej0GXhOn48Ouu5mlca4jt8ZEuwXmDVv74A8uBQclsA=="],
 
@@ -1084,11 +1084,13 @@
 
     "@turnkey/crypto/@noble/hashes": ["@noble/hashes@1.8.0", "", {}, "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="],
 
-    "@turnkey/crypto/@turnkey/sdk-types": ["@turnkey/sdk-types@1.12.0", "", {}, "sha512-uITUqc/IdSn2ixBQOu6P93hJYttBAwQ0YdNj0QTXeCbXzTe5gxMRGnxmGdYDNT+IXZTq1LmVJ8QXnvQBmEGeEQ=="],
-
-    "@turnkey/http/@turnkey/api-key-stamper": ["@turnkey/api-key-stamper@0.6.20", "", { "dependencies": { "@noble/curves": "^1.3.0", "@turnkey/crypto": "2.14.0", "@turnkey/encoding": "0.6.0", "sha256-uint8array": "^0.10.7" } }, "sha512-uPeUh5+7MQu7wDD7pKS0FX/z0C46q1DcqXP68I0baI7HZiSdLKZTnDpQrFyNy2b7AGxgpjfSdtBaAzn5+BVDEg=="],
+    "@turnkey/crypto/@turnkey/sdk-types": ["@turnkey/sdk-types@1.13.0", "", {}, "sha512-03S1MT4D9XEFSlkM3iwLTFzNa7kZ1KYRIzqOi8k/sTQ5nuBj2pkbsWozHVQKYNxsNxOuwy6eLhvikZjJNz9l0Q=="],
 
     "@turnkey/indexed-db-stamper/@turnkey/sdk-types": ["@turnkey/sdk-types@1.12.0", "", {}, "sha512-uITUqc/IdSn2ixBQOu6P93hJYttBAwQ0YdNj0QTXeCbXzTe5gxMRGnxmGdYDNT+IXZTq1LmVJ8QXnvQBmEGeEQ=="],
+
+    "@turnkey/sdk-browser/@turnkey/api-key-stamper": ["@turnkey/api-key-stamper@0.6.19", "", { "dependencies": { "@noble/curves": "^1.3.0", "@turnkey/crypto": "2.13.4", "@turnkey/encoding": "0.6.0", "sha256-uint8array": "^0.10.7" } }, "sha512-PGUXp4x3jl7EqUabwrbWwl/fnlOEoyFhAMYAEiqL404UKRrNLK7fn2k9dSBfNXB4ERZ2ZUb6RCXNzRmVyOCj6A=="],
+
+    "@turnkey/sdk-browser/@turnkey/crypto": ["@turnkey/crypto@2.13.4", "", { "dependencies": { "@noble/ciphers": "1.3.0", "@noble/curves": "1.9.0", "@noble/hashes": "1.8.0", "@peculiar/x509": "1.12.3", "@turnkey/encoding": "0.6.0", "@turnkey/sdk-types": "1.12.0", "borsh": "2.0.0", "cbor-js": "0.1.0" } }, "sha512-0zYFQuXQ6hxiok3XnzhpKEnQyDkSIIVJuddFtSXDN+CdyhTo/AsNDfndaNJNm4JH2+XKZyw3H2eaW93o885L7w=="],
 
     "@turnkey/sdk-browser/@turnkey/http": ["@turnkey/http@6.8.0", "", { "dependencies": { "@turnkey/api-key-stamper": "0.6.19", "@turnkey/encoding": "0.6.0", "@turnkey/webauthn-stamper": "0.6.0", "cross-fetch": "^3.1.5" } }, "sha512-2m0frZ/Eo3xNdguQ5/DZVL0tMvqYgurQTV9pH0PmF1jFsaXnPwUoMSwwa9nEI4fT5Wekly+Q5nIEjKQrISw9hA=="],
 
@@ -1096,13 +1098,7 @@
 
     "@turnkey/sdk-browser/@turnkey/wallet-stamper": ["@turnkey/wallet-stamper@1.1.31", "", { "dependencies": { "@turnkey/crypto": "2.13.4", "@turnkey/encoding": "0.6.0" }, "optionalDependencies": { "viem": "^2.21.35" } }, "sha512-NrAMYulSGVNdhBiRNMLWFzHiPCwjzbPxGv1Pyo+rc5NUpV6LufgqgOQb1PlIB5iIs5YwJenmFNPHhMy6rP/Kkw=="],
 
-    "@turnkey/sdk-server/@turnkey/api-key-stamper": ["@turnkey/api-key-stamper@0.6.20", "", { "dependencies": { "@noble/curves": "^1.3.0", "@turnkey/crypto": "2.14.0", "@turnkey/encoding": "0.6.0", "sha256-uint8array": "^0.10.7" } }, "sha512-uPeUh5+7MQu7wDD7pKS0FX/z0C46q1DcqXP68I0baI7HZiSdLKZTnDpQrFyNy2b7AGxgpjfSdtBaAzn5+BVDEg=="],
-
-    "@turnkey/sdk-server/@turnkey/crypto": ["@turnkey/crypto@2.14.0", "", { "dependencies": { "@noble/ciphers": "1.3.0", "@noble/curves": "1.9.0", "@noble/hashes": "1.8.0", "@peculiar/x509": "1.12.3", "@turnkey/encoding": "0.6.0", "@turnkey/sdk-types": "1.13.0", "borsh": "2.0.0", "cbor-js": "0.1.0" } }, "sha512-P+jSiV9xQqJqS+vG2OzpxWmVKDUWYui1x40xOsUhMFSdVQlC/v72+EslNOTguDreO8RniNgWXv6QrJ3mRCCZ+w=="],
-
     "@turnkey/sdk-server/@turnkey/sdk-types": ["@turnkey/sdk-types@1.13.0", "", {}, "sha512-03S1MT4D9XEFSlkM3iwLTFzNa7kZ1KYRIzqOi8k/sTQ5nuBj2pkbsWozHVQKYNxsNxOuwy6eLhvikZjJNz9l0Q=="],
-
-    "@turnkey/wallet-stamper/@turnkey/crypto": ["@turnkey/crypto@2.14.0", "", { "dependencies": { "@noble/ciphers": "1.3.0", "@noble/curves": "1.9.0", "@noble/hashes": "1.8.0", "@peculiar/x509": "1.12.3", "@turnkey/encoding": "0.6.0", "@turnkey/sdk-types": "1.13.0", "borsh": "2.0.0", "cbor-js": "0.1.0" } }, "sha512-P+jSiV9xQqJqS+vG2OzpxWmVKDUWYui1x40xOsUhMFSdVQlC/v72+EslNOTguDreO8RniNgWXv6QrJ3mRCCZ+w=="],
 
     "bitcoinjs-lib/@noble/hashes": ["@noble/hashes@1.8.0", "", {}, "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="],
 
@@ -1146,21 +1142,11 @@
 
     "@turnkey/api-key-stamper/@noble/curves/@noble/hashes": ["@noble/hashes@1.8.0", "", {}, "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="],
 
-    "@turnkey/http/@turnkey/api-key-stamper/@noble/curves": ["@noble/curves@1.9.1", "", { "dependencies": { "@noble/hashes": "1.8.0" } }, "sha512-k11yZxZg+t+gWvBbIswW0yoJlu8cHOC7dhunwOzoWH/mXGBiYyR4YY6hAEK/3EUs4UpB8la1RfdRpeGsFHkWsA=="],
+    "@turnkey/sdk-browser/@turnkey/api-key-stamper/@noble/curves": ["@noble/curves@1.9.1", "", { "dependencies": { "@noble/hashes": "1.8.0" } }, "sha512-k11yZxZg+t+gWvBbIswW0yoJlu8cHOC7dhunwOzoWH/mXGBiYyR4YY6hAEK/3EUs4UpB8la1RfdRpeGsFHkWsA=="],
 
-    "@turnkey/http/@turnkey/api-key-stamper/@turnkey/crypto": ["@turnkey/crypto@2.14.0", "", { "dependencies": { "@noble/ciphers": "1.3.0", "@noble/curves": "1.9.0", "@noble/hashes": "1.8.0", "@peculiar/x509": "1.12.3", "@turnkey/encoding": "0.6.0", "@turnkey/sdk-types": "1.13.0", "borsh": "2.0.0", "cbor-js": "0.1.0" } }, "sha512-P+jSiV9xQqJqS+vG2OzpxWmVKDUWYui1x40xOsUhMFSdVQlC/v72+EslNOTguDreO8RniNgWXv6QrJ3mRCCZ+w=="],
+    "@turnkey/sdk-browser/@turnkey/crypto/@noble/curves": ["@noble/curves@1.9.0", "", { "dependencies": { "@noble/hashes": "1.8.0" } }, "sha512-7YDlXiNMdO1YZeH6t/kvopHHbIZzlxrCV9WLqCY6QhcXOoXiNCMDqJIglZ9Yjx5+w7Dz30TITFrlTjnRg7sKEg=="],
 
-    "@turnkey/sdk-server/@turnkey/api-key-stamper/@noble/curves": ["@noble/curves@1.9.1", "", { "dependencies": { "@noble/hashes": "1.8.0" } }, "sha512-k11yZxZg+t+gWvBbIswW0yoJlu8cHOC7dhunwOzoWH/mXGBiYyR4YY6hAEK/3EUs4UpB8la1RfdRpeGsFHkWsA=="],
-
-    "@turnkey/sdk-server/@turnkey/crypto/@noble/curves": ["@noble/curves@1.9.0", "", { "dependencies": { "@noble/hashes": "1.8.0" } }, "sha512-7YDlXiNMdO1YZeH6t/kvopHHbIZzlxrCV9WLqCY6QhcXOoXiNCMDqJIglZ9Yjx5+w7Dz30TITFrlTjnRg7sKEg=="],
-
-    "@turnkey/sdk-server/@turnkey/crypto/@noble/hashes": ["@noble/hashes@1.8.0", "", {}, "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="],
-
-    "@turnkey/wallet-stamper/@turnkey/crypto/@noble/curves": ["@noble/curves@1.9.0", "", { "dependencies": { "@noble/hashes": "1.8.0" } }, "sha512-7YDlXiNMdO1YZeH6t/kvopHHbIZzlxrCV9WLqCY6QhcXOoXiNCMDqJIglZ9Yjx5+w7Dz30TITFrlTjnRg7sKEg=="],
-
-    "@turnkey/wallet-stamper/@turnkey/crypto/@noble/hashes": ["@noble/hashes@1.8.0", "", {}, "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="],
-
-    "@turnkey/wallet-stamper/@turnkey/crypto/@turnkey/sdk-types": ["@turnkey/sdk-types@1.13.0", "", {}, "sha512-03S1MT4D9XEFSlkM3iwLTFzNa7kZ1KYRIzqOi8k/sTQ5nuBj2pkbsWozHVQKYNxsNxOuwy6eLhvikZjJNz9l0Q=="],
+    "@turnkey/sdk-browser/@turnkey/crypto/@noble/hashes": ["@noble/hashes@1.8.0", "", {}, "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="],
 
     "cliui/strip-ansi/ansi-regex": ["ansi-regex@6.3.0", "", {}, "sha512-WpDfL7NO6j7tH88IDBNVdUJxDh9nmCteAVW9dsep846XdwF4naCBK+/tGLX3KJgcpgMRXCFlTM2hKGoK9FsdrQ=="],
 
@@ -1172,14 +1158,6 @@
 
     "wrap-ansi/strip-ansi/ansi-regex": ["ansi-regex@6.3.0", "", {}, "sha512-WpDfL7NO6j7tH88IDBNVdUJxDh9nmCteAVW9dsep846XdwF4naCBK+/tGLX3KJgcpgMRXCFlTM2hKGoK9FsdrQ=="],
 
-    "@turnkey/http/@turnkey/api-key-stamper/@noble/curves/@noble/hashes": ["@noble/hashes@1.8.0", "", {}, "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="],
-
-    "@turnkey/http/@turnkey/api-key-stamper/@turnkey/crypto/@noble/curves": ["@noble/curves@1.9.0", "", { "dependencies": { "@noble/hashes": "1.8.0" } }, "sha512-7YDlXiNMdO1YZeH6t/kvopHHbIZzlxrCV9WLqCY6QhcXOoXiNCMDqJIglZ9Yjx5+w7Dz30TITFrlTjnRg7sKEg=="],
-
-    "@turnkey/http/@turnkey/api-key-stamper/@turnkey/crypto/@noble/hashes": ["@noble/hashes@1.8.0", "", {}, "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="],
-
-    "@turnkey/http/@turnkey/api-key-stamper/@turnkey/crypto/@turnkey/sdk-types": ["@turnkey/sdk-types@1.13.0", "", {}, "sha512-03S1MT4D9XEFSlkM3iwLTFzNa7kZ1KYRIzqOi8k/sTQ5nuBj2pkbsWozHVQKYNxsNxOuwy6eLhvikZjJNz9l0Q=="],
-
-    "@turnkey/sdk-server/@turnkey/api-key-stamper/@noble/curves/@noble/hashes": ["@noble/hashes@1.8.0", "", {}, "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="],
+    "@turnkey/sdk-browser/@turnkey/api-key-stamper/@noble/curves/@noble/hashes": ["@noble/hashes@1.8.0", "", {}, "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="],
   }
 }
