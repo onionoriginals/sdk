@@ -115,7 +115,7 @@
     "b58": "^4.0.3",
     "bitcoinjs-lib": "^7.0.5",
     "cborg": "^6.2.1",
-    "didwebvh-ts": "^3.0.0",
+    "didwebvh-ts": "^3.2.1",
     "fflate": "^0.8.3",
     "jsonld": "^9.0.0",
     "micro-ordinals": "^0.4.0",
