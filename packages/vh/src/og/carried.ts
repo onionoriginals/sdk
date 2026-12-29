@@ -10,6 +10,7 @@
  * caller, and a resolver is asked only on the caller's opt-in for this one
  * read (P7.13), never because a file was opened, previewed or imported.
  */
+import { OriginalsError } from "../errors.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "../json/index.js";
 import type { LogEntry } from "../log/index.js";
 import { carriedDisclosure, carrierFor, locateCarrier, removeCarrier, sameCarrier, writeCarriedFile, type Carrier, type CarriedDisclosure } from "../originals/carried.js";
@@ -183,12 +184,44 @@ export function carriedOgDisclosure(entries: OgEntry[]): CarriedDisclosure {
   return carriedDisclosure(entries as unknown as LogEntry[]);
 }
 
+export interface WriteCarriedOgOptions {
+  /** What `carriedOgDisclosure` returned for these entries, once the user has been shown it (P7.15). */
+  disclosed: CarriedDisclosure;
+  /**
+   * The evidence the last entry is accepted on, as for `verifyOriginal`: signer histories and, for an
+   * anchored Original, its sat. Required once an entry names an anchoring sat, since only that sat says
+   * whether the entry was accepted (P9.13). With it, any last entry the report does not label `accepted` is refused.
+   */
+  evidence?: EvidenceSet;
+}
+
 /**
  * Write a carried file (P7.11, P7.15): `version` with `entries`, genesis through an accepted checkpoint,
- * in the carrier the last entry's media type has. Refuses a draft, bytes other than the last entry's
- * version, a preview, a media type with no carrier, a carrier P14.16 or P14.17 forbids, and a write without
- * the disclosure shown first. Adding a carrier signs nothing (P7.16).
+ * in the carrier the last entry's media type has. Refuses a draft, a last entry that is not accepted on the
+ * evidence given, bytes other than the last entry's version, a preview, a media type with no carrier, a
+ * carrier P14.16 or P14.17 forbids, and a write without the disclosure shown first. Adding a carrier signs
+ * nothing (P7.16).
  */
-export function writeCarriedOgFile(version: Uint8Array, entries: OgEntry[], options: { disclosed: CarriedDisclosure }): Promise<Uint8Array> {
-  return writeCarriedFile(version, entries as unknown as LogEntry[], options);
+export async function writeCarriedOgFile(version: Uint8Array, entries: OgEntry[], options: WriteCarriedOgOptions): Promise<Uint8Array> {
+  const out = await writeCarriedFile(version, entries as unknown as LogEntry[], { disclosed: options?.disclosed });
+  await requireAccepted(entries, options.evidence);
+  return out;
+}
+
+/** P7.15: only an accepted checkpoint is carried; for an anchored Original, one accepted on its sat. */
+async function requireAccepted(entries: OgEntry[], evidence: EvidenceSet | undefined): Promise<void> {
+  const refuse = (message: string) => { throw new OriginalsError("invalid-evidence", "CARRIER_NOT_ACCEPTED", message, { rule: "P7.15" }); };
+  const last = entries[entries.length - 1];
+  if (!evidence) {
+    if (entries.some((e) => stateOf(e).asset.aliases?.some((a) => a.startsWith("did:btco:")))) {
+      refuse("this Original is anchored to Bitcoin: pass the evidence that shows its last entry was accepted there (P7.15, P9.13)");
+    }
+    return;
+  }
+  if (evidence.original !== stateOf(last).id) refuse("the evidence is for another Original");
+  const log = { kind: "log" as const, source: "carrier", bytes: enc.encode(serializeLog(entries)) };
+  const report = await verifyOriginal({ ...evidence, inputs: [...evidence.inputs, log] });
+  if (report.entries.find((e) => e.versionId === last.versionId)?.status !== "accepted") {
+    refuse("the last entry is not accepted on this evidence, so the file is not written (P7.15)");
+  }
 }

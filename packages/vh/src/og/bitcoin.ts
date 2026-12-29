@@ -14,7 +14,7 @@
 import { buyerReportVisitBudget, comparePosition, continueBuyerClassification, earlierAnchorReports, signerSatWithHolderWarnings, type BuyerClassificationBudget } from "./buyer-classification.js";
 import { isJsonObject, type JsonObject } from "../json/index.js";
 import { decodeCbor } from "../originals/cbor.js";
-import { checkChainLink, checkEntryShape, checkParameters, parseLogFile, resourceDigest, versionNumber, type OgEntry } from "./log.js";
+import { checkChainLink, checkEntryShape, checkParameters, ogHash, parseLogFile, resourceDigest, scidInput, versionNumber, type OgEntry } from "./log.js";
 import { envelopesInWitness, parseEnvelope, parseTransaction, readInscription, type InscriptionReading } from "./inscription.js";
 import { isOutputOutpoint, offlineFrom, outcomeOf, reportInputs, sortDiagnostics, unavailableBuyerReport, verifiedBuyerReport, type Axes, type BuyerVerificationResult, type Diagnostic, type EntryLabel, type EvidenceSet, type InscriptionRead, type MissingAnchorEvidence, type Report, type SatRead, type SatReadHolder, type SignerLabel, type Tip } from "./report.js";
 import { OG_LIMITS, OG_METHOD, OgRuleError, reject } from "./rules.js";
@@ -478,6 +478,41 @@ function anchorOnSat(sat: MergedSat, original: string, c: JudgeContext): { outco
   return { outcome, publications };
 }
 
+/**
+ * Whether a publication carries this Original's genesis entry under another method value (P14.1). The did:og is
+ * the hash of its genesis entry (P14.28), so nobody else can inscribe an entry that passes this.
+ */
+function genesisOfAnotherMethod(pub: Publication, original: string): boolean {
+  const genesis = rawEntries(pub).find((e) => typeof e.versionId === "string" && e.versionId.startsWith("1-"));
+  if (!genesis || !isJsonObject(genesis.parameters) || !isJsonObject(genesis.state) || genesis.state.id !== original) return false;
+  const { method, scid } = genesis.parameters;
+  if (typeof method !== "string" || method === OG_METHOD || typeof scid !== "string" || original !== `did:og:${scid}`) return false;
+  try {
+    return ogHash(scidInput(genesis)) === scid;
+  } catch {
+    return false;
+  }
+}
+
+/** The entries of an anchor and of the publications on its sat that extend it, as far as they are accepted (P9.13). */
+function anchoredBranch({ anchor, sat }: SatOutcome, publications: Publication[], c: JudgeContext): OgEntry[] {
+  let head = anchor!.judged.head!;
+  const entries = [...anchor!.judged.entries];
+  for (const pub of publications) {
+    if (chainOrder(pub.final, anchor!.pub.final) <= 0) continue;
+    const judged = judge(pub, head, { ...c, sat: sat.sat });
+    if (!judged.ok || !judged.head) continue;
+    entries.push(...judged.entries);
+    head = judged.head;
+  }
+  return entries;
+}
+
+/** The rule and reason of `anchoring-sat-not-read` for a sat that is read, but not in full (P14.25). */
+const satNotReadInFull = (m: MergedSat): Pick<Diagnostic, "rule" | "reason"> => m.disputed
+  ? { rule: "P9.10", reason: "The indexes used disagree on this sat's inscriptions." }
+  : { rule: "P9.17", reason: "This sat is not read in full." };
+
 /** Report-only continuation; does not change the first-decision scan for anchor selection. */
 function undecidedCandidates(
   { outcome, publications }: { outcome: SatOutcome; publications: Publication[] },
@@ -564,6 +599,11 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options
   const undecided = outcomes.filter((o) => o.outcome.undetermined).sort((a, b) => chainOrder(at(a), at(b)));
   const first = valid[0];
 
+  // P14.1 (T14-085): the Original's own genesis entry, inscribed, names another method value.
+  if (!first && outcomes.some((o) => o.publications.some((p) => genesisOfAnotherMethod(p, evidence.original)))) {
+    return verifiedBuyerReport(unsupportedReport(evidence));
+  }
+
   if (!first) {
     // Not anchored on any sat read, or missing evidence: what the copies show, with the Bitcoin result.
     // An undetermined anchoring publication's entries are a copy of the log too (P7.14), read without the anchor.
@@ -575,13 +615,19 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options
     const readSats = new Set([...merged.values()].filter((m) => readInFullSat(m) && !undecidedSats.has(m.sat)).map((m) => m.sat));
     const report = await verifyOffChain(evidence, withPending, { bitcoinRead: true, readSats, undecidedSats });
     const a = report.axes as Axes;
+    // P14.25: P7.14 is for a named anchoring sat that is not read at all. One read, but not in full, is P9.17,
+    // and one its indexes disagree on is P9.10.
+    for (const d of report.diagnostics) {
+      const m = d.code === "anchoring-sat-not-read" ? merged.get(d.item.id) : undefined;
+      if (m) Object.assign(d, satNotReadInFull(m));
+    }
     const extra: Diagnostic[] = [];
     // A sat whose indexes disagree, or that is not read in full, and that carries Originals inscriptions or an anchor the copies name.
     const named = new Set(report.diagnostics.filter((d) => d.code === "anchoring-sat-not-read").map((d) => d.item.id));
     for (const m of merged.values()) {
       if (readInFullSat(m) || named.has(m.sat)) continue;
       const carries = m.inscriptions.some((i) => !i.unread && readInscription(i.envelope).kind !== "other") || m.inscriptions.some((i) => i.unread);
-      if (carries) extra.push({ code: "anchoring-sat-not-read", rule: m.disputed ? "P9.10" : "P9.17", item: { kind: "sat", id: m.sat }, reason: m.disputed ? "The indexes used disagree on this sat's inscriptions." : "This sat is not read in full." });
+      if (carries) extra.push({ code: "anchoring-sat-not-read", item: { kind: "sat", id: m.sat }, ...satNotReadInFull(m) });
     }
     // What each undetermined anchoring publication lacks (D22): its entries' signers' logs or sats.
     for (const o of undecided) for (const l of o.outcome.lacking ?? []) {
@@ -603,7 +649,11 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options
   // Follow the anchoring sat's publications that extend the head (P9.13, P9.36).
   const anchorSat = first.outcome.sat;
   const anchor = first.outcome.anchor!;
-  const labels: EntryLabel[] = [];
+  let labels: EntryLabel[] = [];
+  // The label of an entry off the accepted branch. Numbered below the anchoring entry, it is on a branch that
+  // lost to the anchor (P9.16); from there on, it does not extend the head (P9.12, P9.13).
+  const anchorNumber = versionNumber(anchor.judged.entries[anchor.judged.entries.length - 1].versionId);
+  const offBranch = (versionId: string) => (versionNumber(versionId) < anchorNumber ? "conflicting" : "ignored");
   const unverifiable: NonNullable<Report["bitcoin"]>["unverifiable"] = [];
   const waiting: NonNullable<Report["bitcoin"]>["waiting"] = [];
   const lacking: Array<{ signers: MissingSigner[]; sat?: string }> = [];
@@ -612,29 +662,39 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options
   const inscribed: Array<{ entry: OgEntry; block: number; ordering: "existed-by-block" | "chain-ordered" }> = [];
   anchor.judged.entries.forEach((e, k) => inscribed.push({ entry: e, block: anchor.pub.final.height, ordering: k < anchor.judged.entries.length - 1 ? "existed-by-block" : "chain-ordered" }));
   if (anchor.judged.fullBody) bodies.set(resourceDigest(anchor.judged.fullBody), anchor.judged.fullBody);
-  let blockedOn: { inscription: string; head: string } | undefined;
+  /** The first publication extending the head that is unverifiable: the head cannot move past it (P9.36). */
+  let blockedOn: string | undefined;
+  /** The heads that would follow if it, and the publications waiting on it, were accepted. */
+  const pending: Head[] = [];
   // Every publication the reported head depends on, for the transfer depth (P7.22).
   const headPublications: Publication[] = [anchor.pub];
   const afterAnchor = first.publications.filter((p) => chainOrder(p.final, anchor.pub.final) > 0);
   for (const pub of afterAnchor) {
-    if (blockedOn) {
-      // P9.36: a later publication from the same head, or extending the unverifiable one, waits on it.
-      waiting.push({ inscription: pub.parts[0].id, waitsOn: blockedOn.inscription });
-      continue;
-    }
-    const judged = judge(pub, head, { ...c, sat: anchorSat.sat });
+    // What it extends: the head, or an entry that is itself undecided (P9.36).
+    const raw = rawEntries(pub);
+    const from = raw.length === 1 ? pending.find((h) => extendsHead(raw[0] as unknown as OgEntry, h)) ?? head : head;
+    const judged = judge(pub, from, { ...c, sat: anchorSat.sat });
     const entryId = judged.entries[0]?.versionId;
     if (!judged.ok) {
       // Not extending the head (another branch, or another Original): ignored; otherwise rejected.
-      const extends_ = judged.entries.length === 1 && extendsHead(judged.entries[0], head);
-      if (entryId) labels.push(extends_ ? { versionId: entryId, status: "rejected", rule: judged.rule ?? "P9.15" } : { versionId: entryId, status: "ignored" });
+      const extends_ = judged.entries.length === 1 && extendsHead(judged.entries[0], from);
+      if (extends_) labels.push({ versionId: entryId, status: "rejected", rule: judged.rule ?? "P9.15" });
+      else for (const e of judged.entries) labels.push({ versionId: e.versionId, status: offBranch(e.versionId) });
+      continue;
+    }
+    if (blockedOn !== undefined) {
+      // P9.36: a later publication from the same head, or extending the unverifiable one, waits on it.
+      waiting.push({ inscription: pub.parts[0].id, waitsOn: blockedOn });
+      pending.push(judged.head!);
+      labels.push({ versionId: entryId, status: "waiting" });
       continue;
     }
     if (judged.unverifiable) {
       unverifiable.push({ inscription: pub.final.id, did: judged.unverifiable.did, versionId: judged.unverifiable.versionId });
       lacking.push({ signers: [judged.unverifiable] });
       labels.push({ versionId: entryId, status: "unverifiable" });
-      blockedOn = { inscription: pub.final.id, head: head.entry.versionId };
+      blockedOn = pub.final.id;
+      pending.push(judged.head!);
       continue;
     }
     head = judged.head!;
@@ -644,21 +704,33 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options
   }
   // Owner ruling (23 November 2026): our anchoring publications on other sats that cannot be decided are
   // ignored: not listed, no diagnostic, no effect on the checks; they only keep uniqueness provisional (P9.16).
-  // Copies' entries that are not on the sat: after the anchor they are ignored (P9.12, T9-005); before
-  // it they are on a branch that lost to the anchor, so conflicting (P7.19, P9.16).
   const onSat = new Set(inscribed.map((x) => x.entry.versionId));
-  const anchorNumber = versionNumber(anchor.judged.entries[anchor.judged.entries.length - 1].versionId);
+  // An entry inscribed more than once has one label (P7.19): accepted wherever it is, then any other over ignored.
+  const decided = new Set(labels.filter((l) => l.status !== "ignored").map((l) => l.versionId));
+  const labelled = new Set<string>();
+  labels = labels.filter((l) => {
+    if (onSat.has(l.versionId) || labelled.has(l.versionId) || (l.status === "ignored" && decided.has(l.versionId))) return false;
+    labelled.add(l.versionId);
+    return true;
+  });
+  // P9.16: a valid anchor on another sat that comes later in chain order, and what extends it there, lost to this one.
+  for (const { outcome, publications } of valid.slice(1)) for (const e of anchoredBranch(outcome, publications, c)) {
+    if (onSat.has(e.versionId) || labelled.has(e.versionId)) continue;
+    labelled.add(e.versionId);
+    labels.push({ versionId: e.versionId, status: "conflicting" });
+  }
+  // Copies' entries that are not on the sat (P9.12, T9-005).
   for (const copy of gathered.copies) for (const v of copy.values) {
-    if (!isJsonObject(v) || typeof v.versionId !== "string" || onSat.has(v.versionId) || labels.some((l) => l.versionId === v.versionId)) continue;
-    labels.push({ versionId: v.versionId, status: versionNumber(v.versionId) < anchorNumber ? "conflicting" : "ignored" });
+    if (!isJsonObject(v) || typeof v.versionId !== "string" || onSat.has(v.versionId) || labelled.has(v.versionId)) continue;
+    labelled.add(v.versionId);
+    labels.push({ versionId: v.versionId, status: offBranch(v.versionId) });
   }
 
   // Labels of the accepted entries (P7.19): inscribed entries are current-key if accepted.
+  let lastAuthorEntry = inscribed.length - 1;
+  while (lastAuthorEntry >= 0 && isEditorEntry(inscribed[lastAuthorEntry].entry)) lastAuthorEntry--;
   inscribed.forEach(({ entry, block, ordering }, k) => {
-    labels.push({
-      versionId: entry.versionId, status: "accepted", authority: "current-key",
-      endorsed: inscribed.slice(k + 1).some((x) => !isEditorEntry(x.entry)), ordering, block,
-    });
+    labels.push({ versionId: entry.versionId, status: "accepted", authority: "current-key", endorsed: k < lastAuthorEntry, ordering, block });
   });
   labels.sort((a, b) => versionNumber(a.versionId) - versionNumber(b.versionId) || (a.versionId < b.versionId ? -1 : 1));
 
