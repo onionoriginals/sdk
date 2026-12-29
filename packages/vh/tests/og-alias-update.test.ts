@@ -76,11 +76,13 @@ describe('checkAliasUpdate', () => {
     const cp = await aliasCheckpoint(asPackage(w));
     expect(cp.problem).toBeNull();
     expect(cp.entry!.versionId).toBe(w.head.versionId);
-    const unsigned = prepareAliasEntry(cp.entry!, al.did, '2026-11-01T01:00:00Z');
+    // The helpers share one clock across test files, so the time follows the head rather than being fixed.
+    const later = new Date(Date.parse(w.head.versionTime) + 1000).toISOString().replace('.000Z', 'Z');
+    const unsigned = prepareAliasEntry(cp.entry!, al.did, later);
     expect(stateOf({ ...unsigned, proof: [] } as OgEntry).transitions).toEqual([]);
     const signed = await signEntry(unsigned, w.author.ref().verificationMethod, w.author.key);
     expect((await checkAliasUpdate({ evidence: asPackage(w), entry: line(signed), aliasLog: al.log })).status).toBe('verified');
-    expect(() => prepareAliasEntry(cp.entry!, 'did:web:example.com', '2026-11-01T01:00:00Z')).toThrow();
+    expect(() => prepareAliasEntry(cp.entry!, 'did:web:example.com', later)).toThrow();
   });
 
   test('P5.3: an entry signed by any other key is rejected', async () => {
