@@ -174,7 +174,7 @@
     },
     "packages/vh": {
       "name": "@originals/vh",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "dependencies": {
         "@noble/curves": "^2.2.0",
         "@noble/hashes": "^2.0.1",
