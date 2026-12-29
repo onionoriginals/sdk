@@ -1,5 +1,11 @@
 # @originals/vh
 
+## 0.5.2
+
+### Patch Changes
+
+- did:og: verifying a long log takes seconds, up to the 10,000 entries P14.13 requires. Reports are unchanged.
+
 ## 0.5.1
 
 ### Patch Changes
