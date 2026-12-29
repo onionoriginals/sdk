@@ -5,6 +5,7 @@ import { textBlockRefusal } from '../src/originals/carried-syntax.js';
 import {
   carrierFor, carriedOgDisclosure, readCarriedFile, removeCarrier, resourceDigest, serializeLog, writeCarriedOgFile, type OgEntry,
 } from '../src/og/index.js';
+import { anchoring, Chain } from './helpers/og-chain.js';
 import { axes, descOf, enc, webvhSigner, World, type Signer } from './helpers/og-world.js';
 
 const MAGIC = Uint8Array.of(0x89, 0x4f, 0x52, 0x49, 0x47, 0x49, 0x4e, 0x41, 0x4c, 0x4c, 0x4f, 0x47, 0x0d, 0x0a, 0x1a, 0x0a);
@@ -124,7 +125,11 @@ describe('reading a carried file (P7.12–P7.14)', () => {
     const w = await original(png, 'image/png');
     const preAnchor = [...w.entries];
     const anchor = await w.entry((s) => { s.asset.aliases = ['did:btco:reg:9']; s.asset.body = 'none'; });
-    const r = await readCarriedFile(await write(png, w), { histories: history(w) });
+    // Written on the evidence of the sat it is anchored on (P7.15), read here without it.
+    const chain = new Chain();
+    chain.publish('did:btco:reg:9', anchoring(w));
+    const file = await writeCarriedOgFile(png, w.entries, { disclosed: carriedOgDisclosure(w.entries), evidence: chain.evidence(w.did) });
+    const r = await readCarriedFile(file, { histories: history(w) });
     expect(axes(r.report!)).toMatchObject({ state: 'historical-checkpoint', bitcoin: 'missing-evidence' });
     expect(r.report!.entries.find((e) => e.versionId === anchor.versionId)?.status).toBe('unchecked');
     expect(r.overall.status).toBe('incomplete');

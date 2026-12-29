@@ -295,8 +295,12 @@ interface EvalOptions {
 function evaluateTree(tree: Tree, histories: Histories, opts: EvalOptions): Map<string, Evaluated> {
   const out = new Map<string, Evaluated>();
   const allowed = opts.target ? ancestorsOf(tree, opts.target) : undefined;
-  const visit = (id: string, ctx: BranchContext | undefined, lastVersions: Map<string, number>, anchored: boolean) => {
-    if (allowed && !allowed.has(id)) return;
+  // An explicit stack, parents before children: a log may hold 10,000 entries (P14.13), too deep to recurse.
+  interface Step { id: string; ctx?: BranchContext; lastVersions: Map<string, number>; anchored: boolean }
+  const todo: Step[] = (tree.children.get(null) ?? []).map((id) => ({ id, lastVersions: new Map<string, number>(), anchored: false })).reverse();
+  for (let step = todo.pop(); step; step = todo.pop()) {
+    const { id, ctx, lastVersions, anchored } = step;
+    if (allowed && !allowed.has(id)) continue;
     const node = tree.nodes.get(id)!;
     const entry = node.entry;
     const context = ctx ?? genesisContext(entry);
@@ -317,16 +321,16 @@ function evaluateTree(tree: Tree, histories: Histories, opts: EvalOptions): Map<
       ev.status = "rejected";
       ev.rule = ruleOfError(error);
       ev.identityFailure = BINDING_RULES.has(ev.rule) || error.category === "author-binding";
-      return;
+      continue;
     }
     const nextCtx = advance(context, entry);
     const s = stateOf(entry);
     const signer = s.editor ?? s.author;
     const versions = new Map(lastVersions);
     if (ev.status === "accepted") versions.set(identityOf(signer.did), versionNumber(signer.versionId));
-    for (const child of tree.children.get(id) ?? []) visit(child, nextCtx, versions, nextAnchored);
-  };
-  for (const g of tree.children.get(null) ?? []) visit(g, undefined, new Map(), false);
+    const children = tree.children.get(id) ?? [];
+    for (let k = children.length - 1; k >= 0; k--) todo.push({ id: children[k], ctx: nextCtx, lastVersions: versions, anchored: nextAnchored });
+  }
   return out;
 }
 
@@ -497,20 +501,24 @@ export async function verifyOffChain(evidence: EvidenceSet, gathered: Gathered, 
   const evaluated = bound ? evaluateTree(tree, histories, { stopAtAnchor, target: evidence.checkpoint ?? undefined }) : new Map<string, Evaluated>();
 
   // A copy's anchoring entry naming a sat read in full without an anchor, and every entry after it, are ignored (P9.5, P7.19).
+  const anchors = branchAnchors(evaluated);
   if (opts.readSats?.size) {
     for (const ev of evaluated.values()) {
       if (ev.status !== "unchecked") continue;
-      const anchorOfBranch = branchAnchor(tree, ev.node);
+      const anchorOfBranch = anchors.get(ev.node.entry.versionId);
       if (anchorOfBranch && opts.readSats.has(anchorOfBranch)) ev.status = "ignored";
     }
   }
 
   // Authority labels and endorsement (P7.19, P7.20).
   for (const ev of evaluated.values()) if (ev.status === "accepted") ev.authority = authorityOf(ev, histories);
-  const descendants = (id: string): Evaluated[] => (tree.children.get(id) ?? []).flatMap((c) => (evaluated.has(c) ? [evaluated.get(c)!, ...descendants(c)] : []));
-  for (const ev of evaluated.values()) {
-    if (ev.status !== "accepted") continue;
-    ev.endorsed = descendants(ev.node.entry.versionId).some((d) => d.status === "accepted" && !isEditorEntry(d.node.entry) && d.authority === "current-key");
+  // Children come after their parent in `evaluated`, so one pass from the end reaches every descendant first.
+  const endorsed = new Set<string>();
+  for (const ev of [...evaluated.values()].reverse()) {
+    const { entry, parent } = ev.node;
+    const below = endorsed.has(entry.versionId);
+    if (ev.status === "accepted") ev.endorsed = below;
+    if (parent !== null && (below || ev.status === "accepted" && !isEditorEntry(entry) && ev.authority === "current-key")) endorsed.add(parent);
   }
 
   // supersedes settles editor-only branches (P6.9).
@@ -520,7 +528,7 @@ export async function verifyOffChain(evidence: EvidenceSet, gathered: Gathered, 
     for (const id of named) {
       const x = evaluated.get(id);
       if (!x) continue;
-      const branch = [x, ...descendants(id)];
+      const branch = withDescendants(tree, evaluated, id);
       if (branch.every((b) => b.status !== "accepted" || isEditorEntry(b.node.entry))) for (const b of branch) if (b.status === "accepted" || b.status === "unchecked") b.status = "conflicting";
     }
   }
@@ -625,7 +633,7 @@ export async function verifyOffChain(evidence: EvidenceSet, gathered: Gathered, 
   for (const did of satsNamed) diagnostics.push({ code: "signer-sat-not-read", rule: "P9.35", item: { kind: "sat", id: did }, reason: "The did:btco signer's sat is not read in full in the evidence set." });
   const anchorAliases = new Set<string>();
   for (const ev of evaluated.values()) if (ev.status === "unchecked") {
-    const a = branchAnchor(tree, ev.node);
+    const a = anchors.get(ev.node.entry.versionId);
     if (a) anchorAliases.add(a);
   }
   for (const a of anchorAliases) if (!opts.readSats?.has(a) && !opts.undecidedSats?.has(a)) diagnostics.push({ code: "anchoring-sat-not-read", rule: "P7.14", item: { kind: "sat", id: a }, reason: "The log names this anchoring sat, and the evidence set does not read it in full." });
@@ -668,23 +676,43 @@ export async function verifyOffChain(evidence: EvidenceSet, gathered: Gathered, 
   return report;
 }
 
-/** The did:btco alias named by the first anchoring entry on a node's branch, at or before it (P9.10). */
-function branchAnchor(tree: Tree, node: Node): string | undefined {
-  let found: string | undefined;
-  let at: Node | undefined = node;
-  while (at) {
-    const a = (stateOf(at.entry).asset?.aliases as string[] | undefined)?.find((x) => x.startsWith("did:btco:"));
-    if (a) found = a;
-    at = at.parent ? tree.nodes.get(at.parent) : undefined;
+/** The did:btco alias named by the first anchoring entry on each evaluated entry's branch, at or before it (P9.10). */
+function branchAnchors(evaluated: Map<string, Evaluated>): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [id, { node }] of evaluated) {
+    const a = (node.parent !== null ? out.get(node.parent) : undefined) ??
+      (stateOf(node.entry).asset?.aliases as string[] | undefined)?.find((x) => x.startsWith("did:btco:"));
+    if (a) out.set(id, a);
   }
-  return found;
+  return out;
 }
 
+/** An evaluated entry and every evaluated entry that descends from it. */
+function withDescendants(tree: Tree, evaluated: Map<string, Evaluated>, id: string): Evaluated[] {
+  const out: Evaluated[] = [];
+  const todo = [id];
+  for (let at = todo.pop(); at !== undefined; at = todo.pop()) {
+    const ev = evaluated.get(at);
+    if (!ev) continue;
+    out.push(ev);
+    todo.push(...(tree.children.get(at) ?? []));
+  }
+  return out;
+}
+
+/** The last entry common to every branch ending at these heads, or null when they share none. */
 function commonAncestor(tree: Tree, heads: string[]): string | null {
-  const sets = heads.map((h) => ancestorsOf(tree, h));
-  let best: string | null = null;
-  for (const id of sets[0]) if (sets.every((s) => s.has(id)) && (best === null || versionNumber(id) > versionNumber(best))) best = id;
-  return best;
+  const up = (n: Node | undefined) => (n && n.parent !== null ? tree.nodes.get(n.parent) : undefined);
+  let common = tree.nodes.get(heads[0]);
+  for (const head of heads.slice(1)) {
+    let other = tree.nodes.get(head);
+    while (common && other && common !== other) {
+      if (common.index >= other.index) common = up(common);
+      else other = up(other);
+    }
+    if (!common || !other) return null;
+  }
+  return common?.entry.versionId ?? null;
 }
 
 export { isDeactivation };
