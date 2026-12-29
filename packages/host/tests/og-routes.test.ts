@@ -5,13 +5,61 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { base64 } from '@scure/base';
 import { createOgRoutes, ogFileStore } from '../src/og-routes.js';
-import { entryLine, prepareNext, signEntry } from '@originals/vh/og';
+import { entryLine, prepareGenesis, prepareNext, resourceDigest, signEntry } from '@originals/vh/og';
 import { localSigner } from '@originals/vh/crypto';
+import { appendEntry, createLog, serializeLog, signWith } from '@originals/vh/log';
 
 const VEC = join(import.meta.dir, '..', '..', 'vh', 'tests', 'fixtures', 'og-vectors', 'og-1.0-draft.1');
 const read = (p: string) => readFileSync(join(VEC, p), 'utf8');
 const ex = JSON.parse(read('hosted/exchanges.json'));
 const index = JSON.parse(read('index.json'));
+
+describe('did:og routes over a restart (P6.7, T6-033)', () => {
+  test('a removed key stays refused with 422 after a restart from the file store, with only the older signer log', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'og-host-'));
+    try {
+      const line = (e: unknown) => entryLine(e as Parameters<typeof entryLine>[0]);
+      const update = localSigner('Ed25519', new Uint8Array(32).fill(21)), k1 = localSigner('Ed25519', new Uint8Array(32).fill(22)), k2 = localSigner('Ed25519', new Uint8Array(32).fill(23));
+      const vm = `did:key:${update.publicKeyMultibase}#${update.publicKeyMultibase}`;
+      const sign = signWith(update, { cryptosuite: 'eddsa-jcs-2022', verificationMethod: vm });
+      const doc = (id: string, key: string) => ({
+        '@context': ['https://www.w3.org/ns/did/v1', 'https://w3id.org/security/multikey/v1'], id,
+        verificationMethod: [{ id: `${id}#k`, type: 'Multikey', controller: id, publicKeyMultibase: key }], assertionMethod: [`${id}#k`],
+      });
+      const g = await createLog({ versionTime: '2026-10-01T00:00:00Z', parameters: { method: 'did:webvh:1.0', scid: '{SCID}', updateKeys: [update.publicKeyMultibase] }, state: doc('did:webvh:{SCID}:author.example.com', k1.publicKeyMultibase), sign });
+      const did = g.state.id as string;
+      const rotated = await appendEntry(g, { versionTime: '2026-10-02T00:00:00Z', parameters: {}, state: doc(did, k2.publicKeyMultibase), sign });
+      const older = [{ did, log: serializeLog([g]) }], newer = [{ did, log: serializeLog([g, rotated]) }];
+
+      const bytes = new TextEncoder().encode('version 1'), digest = resourceDigest(bytes);
+      const author = { did, verificationMethod: `${did}#k`, versionId: g.versionId };
+      const genesis = await signEntry(prepareGenesis({ versionTime: '2026-11-01T00:00:00Z', state: {
+        id: 'did:og:{SCID}', operation: 'create', author, asset: { name: 'Harbor', status: 'active', network: 'regtest', resource: { mediaType: 'text/plain', size: bytes.length, digest }, aliases: [] }, transitions: [{ from: null, to: digest }],
+      } }), author.verificationMethod, k1);
+      const edit = (name: string) => signEntry(prepareNext(genesis, { versionTime: '2026-11-02T00:00:00Z', parameters: {}, state: { ...genesis.state, operation: 'update', transitions: [], asset: { ...(genesis.state.asset as object), name } } }), author.verificationMethod, k1);
+      const original = genesis.state.id as string;
+      const post = async (entry: string, identities: unknown, resources: unknown[] = []) => {
+        // A new store and host over the same directory for every request, as after a restart.
+        const r = await createOgRoutes({ store: ogFileStore(dir) })(new Request('http://h/og/saves', { method: 'POST', body: JSON.stringify({ original, entry, resources, identities }) }), new URL('http://h/og/saves'));
+        return { status: r.status, body: await r.json() };
+      };
+      expect((await post(line(genesis), older, [{ digest, bytes: base64.encode(bytes) }])).status).toBe(201);
+      const refused = { status: 422, body: { result: 'rejected', rule: 'P6.7', reason: 'key-removed-since' } };
+      const [a, b] = [line(await edit('a')), line(await edit('b'))];
+      expect(await post(a, newer)).toEqual(refused);
+      expect(await post(b, older)).toEqual(refused);
+      expect(await post(a, older)).toEqual(refused);
+      expect(await post(b, [])).toEqual(refused);
+      expect(await ogFileStore(dir).readLog(original)).toBe(line(genesis));
+      // An earlier version kept whatever a submission named, for the whole host: none of it reaches the log kept for this Original.
+      for (const name of [did, `${original} ${did}`, `../og/${original.slice(7)}/signers/x`]) await ogFileStore(dir).putIdentity(name, older[0].log);
+      expect(await post(b, older)).toEqual(refused);
+      expect(await ogFileStore(dir).getSignerLog(original, `did:webvh:${did.split(':')[2]}`)).toBe(newer[0].log);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('did:og routes (T14-079, T6-030)', () => {
   test('the vector exchanges over HTTP, durably stored, and the served log and resources', async () => {

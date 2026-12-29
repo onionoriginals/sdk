@@ -42,6 +42,10 @@ export function ogFileStore(dataDir: string): HostStore {
     return scid;
   };
   const logPath = (o: string) => join(dataDir, 'og', scidOf(o), 'did.jsonl');
+  const hashed = (name: string) => `${bytesToHex(sha256(new TextEncoder().encode(name)))}.jsonl`;
+  const signerPath = (o: string, signer: string) => join(dataDir, 'og', scidOf(o), 'signers', hashed(signer));
+  const identityPath = (did: string) => join(dataDir, 'og-identities', hashed(did));
+  const text = (b: Uint8Array | undefined) => b && new TextDecoder().decode(b);
   const read = (p: string) => (existsSync(p) ? new Uint8Array(readFileSync(p)) : undefined);
   return {
     readLog: (o) => Promise.resolve(read(logPath(o)) && new TextDecoder().decode(read(logPath(o)))),
@@ -58,11 +62,10 @@ export function ogFileStore(dataDir: string): HostStore {
     },
     putResource: (o, d, b) => Promise.resolve(durableWrite(join(dataDir, 'og', scidOf(o), 'resources', d), b)),
     getResource: (o, d) => Promise.resolve(DIGEST.test(d) ? read(join(dataDir, 'og', scidOf(o), 'resources', d)) : undefined),
-    putIdentity: (did, log) => Promise.resolve(durableWrite(join(dataDir, 'og-identities', `${bytesToHex(sha256(new TextEncoder().encode(did)))}.jsonl`), log)),
-    getIdentity: (did) => {
-      const b = read(join(dataDir, 'og-identities', `${bytesToHex(sha256(new TextEncoder().encode(did)))}.jsonl`));
-      return Promise.resolve(b && new TextDecoder().decode(b));
-    },
+    putSignerLog: (o, signer, log) => Promise.resolve(durableWrite(signerPath(o, signer), log)),
+    getSignerLog: (o, signer) => Promise.resolve(text(read(signerPath(o, signer)))),
+    putIdentity: (did, log) => Promise.resolve(durableWrite(identityPath(did), log)),
+    getIdentity: (did) => Promise.resolve(text(read(identityPath(did)))),
   };
 }
 

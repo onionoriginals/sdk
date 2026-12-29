@@ -109,11 +109,11 @@
     },
     "packages/host": {
       "name": "@originals/host",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "dependencies": {
         "@noble/hashes": "^2.0.1",
         "@originals/sdk": "^6.2.0",
-        "@originals/vh": "^0.5.0",
+        "@originals/vh": "^0.5.1",
         "@scure/base": "^2.2.0"
       },
       "devDependencies": {
@@ -174,7 +174,7 @@
     },
     "packages/vh": {
       "name": "@originals/vh",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "dependencies": {
         "@noble/curves": "^2.2.0",
         "@noble/hashes": "^2.0.1",
