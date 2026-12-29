@@ -665,16 +665,24 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options
   /** The first publication extending the head that is unverifiable: the head cannot move past it (P9.36). */
   let blockedOn: string | undefined;
   /** The heads that would follow if it, and the publications waiting on it, were accepted. */
-  const pending: Head[] = [];
+  const pending = new PendingHeads();
   // Every publication the reported head depends on, for the transfer depth (P7.22).
   const headPublications: Publication[] = [anchor.pub];
   const afterAnchor = first.publications.filter((p) => chainOrder(p.final, anchor.pub.final) > 0);
   for (const pub of afterAnchor) {
     // What it extends: the head, or an entry that is itself undecided (P9.36).
     const raw = rawEntries(pub);
-    const from = raw.length === 1 ? pending.find((h) => extendsHead(raw[0] as unknown as OgEntry, h)) ?? head : head;
+    const parent = raw.length === 1 ? pending.parentOf(raw[0] as unknown as OgEntry, head) : head;
+    const from = parent === "limit" ? head : parent;
     const judged = judge(pub, from, { ...c, sat: anchorSat.sat });
     const entryId = judged.entries[0]?.versionId;
+    if (parent === "limit" && blockedOn !== undefined && judged.entries.length === 1 && stateOf(judged.entries[0]).id === evidence.original) {
+      // Which undecided entry it extends, if any, was not looked up: it is listed, never dropped (P9.36).
+      waiting.push({ inscription: pub.parts[0].id, waitsOn: blockedOn });
+      pending.addUnresolved(entryId);
+      labels.push({ versionId: entryId, status: "waiting" });
+      continue;
+    }
     if (!judged.ok) {
       // Not extending the head (another branch, or another Original): ignored; otherwise rejected.
       const extends_ = judged.entries.length === 1 && extendsHead(judged.entries[0], from);
@@ -685,7 +693,7 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options
     if (blockedOn !== undefined) {
       // P9.36: a later publication from the same head, or extending the unverifiable one, waits on it.
       waiting.push({ inscription: pub.parts[0].id, waitsOn: blockedOn });
-      pending.push(judged.head!);
+      pending.add(judged.head!, from);
       labels.push({ versionId: entryId, status: "waiting" });
       continue;
     }
@@ -694,7 +702,7 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options
       lacking.push({ signers: [judged.unverifiable] });
       labels.push({ versionId: entryId, status: "unverifiable" });
       blockedOn = pub.final.id;
-      pending.push(judged.head!);
+      pending.add(judged.head!, from);
       continue;
     }
     head = judged.head!;
@@ -705,11 +713,14 @@ async function verifyAnchored(evidence: EvidenceSet, gathered: Gathered, options
   // Owner ruling (23 November 2026): our anchoring publications on other sats that cannot be decided are
   // ignored: not listed, no diagnostic, no effect on the checks; they only keep uniqueness provisional (P9.16).
   const onSat = new Set(inscribed.map((x) => x.entry.versionId));
-  // An entry inscribed more than once has one label (P7.19): accepted wherever it is, then any other over ignored.
-  const decided = new Set(labels.filter((l) => l.status !== "ignored").map((l) => l.versionId));
+  // An entry inscribed more than once has one label (P7.19): accepted wherever it is, then undecided, then any
+  // other over ignored. A copy that fails says nothing about another copy of the entry.
+  const rank = (l: EntryLabel) => (l.status === "unverifiable" || l.status === "waiting" ? 2 : l.status === "ignored" ? 0 : 1);
+  const ranks = new Map<string, number>();
+  for (const l of labels) ranks.set(l.versionId, Math.max(rank(l), ranks.get(l.versionId) ?? 0));
   const labelled = new Set<string>();
   labels = labels.filter((l) => {
-    if (onSat.has(l.versionId) || labelled.has(l.versionId) || (l.status === "ignored" && decided.has(l.versionId))) return false;
+    if (onSat.has(l.versionId) || labelled.has(l.versionId) || rank(l) < ranks.get(l.versionId)!) return false;
     labelled.add(l.versionId);
     return true;
   });
@@ -995,6 +1006,55 @@ function extendsHead(entry: OgEntry, head: Head): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** How many undecided entries a verification compares later ones with, in all, before it stops looking up parents. */
+const PENDING_COMPARISONS = 4_096;
+
+/**
+ * The heads that undecided publications would leave (P9.36), each entry held once. An entry names its
+ * predecessor only through its hash, so finding which of them it extends means trying those numbered just
+ * below it; the comparisons are limited, and past the limit `parentOf` answers "limit" instead of a head.
+ */
+class PendingHeads {
+  private readonly byNumber = new Map<number, Head[]>();
+  /** What each held entry extends, by versionId. */
+  private readonly parents = new Map<string, Head>();
+  private left = PENDING_COMPARISONS;
+
+  add(head: Head, parent: Head): void {
+    const { versionId } = head.entry;
+    if (this.parents.has(versionId)) return;
+    this.parents.set(versionId, parent);
+    this.numbered(versionId).push(head);
+  }
+
+  /** Hold the place of an entry whose parent was not looked up: what extends it is not looked up either. */
+  addUnresolved(versionId: string): void {
+    this.numbered(versionId);
+  }
+
+  /** What `entry` extends: the accepted head, or an undecided one. The accepted head when it is neither. */
+  parentOf(entry: OgEntry, head: Head): Head | "limit" {
+    const candidates = this.byNumber.get(versionNumber(entry.versionId) - 1);
+    if (!candidates || extendsHead(entry, head)) return head;
+    // The same entry inscribed again extends what it did before; other content under its versionId extends nothing.
+    const known = this.parents.get(entry.versionId);
+    if (known) return extendsHead(entry, known) ? known : head;
+    for (const candidate of candidates) {
+      if (this.left <= 0) break;
+      this.left--;
+      if (extendsHead(entry, candidate)) return candidate;
+    }
+    return this.left > 0 ? head : "limit";
+  }
+
+  private numbered(versionId: string): Head[] {
+    const n = versionNumber(versionId);
+    let heads = this.byNumber.get(n);
+    if (!heads) this.byNumber.set(n, (heads = []));
+    return heads;
   }
 }
 

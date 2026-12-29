@@ -107,6 +107,75 @@ describe('entries waiting on an unverifiable inscription (P9.36)', () => {
   });
 });
 
+describe('many entries waiting on an unverifiable inscription (P9.36)', () => {
+  /** An undecided entry, `first` others beside it, `second` that extend the last of those, and one more that does. */
+  async function crowded(first: number, second: number) {
+    const { w, ed, anchor, chain } = await withEditor();
+    const next = (parent: OgEntry, name: string) => w.entry(rename(name), { parent, by: ed, editor: true, push: false });
+    const x = await next(anchor, 'x');
+    const beside: OgEntry[] = [];
+    for (let k = 0; k < first; k++) beside.push(await next(anchor, `beside ${k}`));
+    const after: OgEntry[] = [];
+    for (let k = 0; k < second; k++) after.push(await next(beside.at(-1)!, `after ${k}`));
+    return { w, ed, anchor, chain, x, beside, after, last: await next(beside.at(-1)!, 'last') };
+  }
+  const statuses = (r: Awaited<ReturnType<typeof verifyOriginal>>, entries: OgEntry[]) => {
+    const by = new Map(r.entries.map((e) => [e.versionId, e.status]));
+    return new Set(entries.map((e) => by.get(e.versionId)));
+  };
+
+  test('thousands of them are each listed, and the accepted log is what it is without them', async () => {
+    const { w, chain, x, beside, after, last } = await crowded(1_500, 1_500);
+    const without = await verifyOriginal(chain.evidence(w.did));
+    for (const e of [x, ...beside, ...after, last]) publish(chain, e);
+    const r = await verifyOriginal(chain.evidence(w.did));
+    expect(statuses(r, [x])).toEqual(new Set(['unverifiable']));
+    expect(statuses(r, [...beside, ...after, last])).toEqual(new Set(['waiting']));
+    expect(r.bitcoin?.waiting).toHaveLength(3_001);
+    expect(r.checkpoint).toBe(without.checkpoint);
+    expect(r.axes).toEqual({ ...without.axes, offline: 'needs-external' });
+    expect(r.entries.filter((e) => e.status === 'accepted')).toEqual(without.entries);
+  }, 60_000);
+
+  test('an author entry after them, and what extends it, are listed as waiting and followed once the log is supplied', async () => {
+    // More pairs to compare than a verification does: what the later entries extend is not looked up.
+    const { w, ed, anchor, chain, x, beside, after } = await crowded(100, 100);
+    const good = await w.entry(rename('good'), { parent: x, push: false });
+    const further = await w.entry(rename('further'), { parent: good, push: false });
+    const another = await World.create(w.author);
+    for (let k = 1; k < w.entries.length; k++) await another.entry((s) => { s.asset.body = 'none'; });
+    const theirs = await another.entry(rename('of another Original'), { parent: await another.entry(), push: false });
+    for (const e of [x, ...beside, ...after, good, further, theirs]) publish(chain, e);
+    const r = await verifyOriginal(chain.evidence(w.did));
+    expect(statuses(r, [...beside, ...after, good, further])).toEqual(new Set(['waiting']));
+    expect(labelOf(r, theirs)?.status).toBe('ignored');
+    expect(r.checkpoint).toBe(anchor.versionId);
+
+    const signed = new Chain();
+    signed.publish(SAT, anchoring(w));
+    for (const e of [x, ...beside, good, further]) publish(signed, e, [ed]);
+    const supplied = await verifyOriginal(signed.evidence(w.did));
+    expect(supplied.checkpoint).toBe(further.versionId);
+    expect(statuses(supplied, [x, good, further])).toEqual(new Set(['accepted']));
+    expect(statuses(supplied, beside)).toEqual(new Set(['ignored']));
+  }, 30_000);
+
+  test('one inscribed many times is compared as one, and other content under its versionId extends nothing', async () => {
+    const { w, chain, x, beside, after, last } = await crowded(20, 1);
+    for (const e of [x, ...beside]) publish(chain, e);
+    for (let k = 0; k < 500; k++) publish(chain, after[0]);
+    const altered = { ...last, versionId: after[0].versionId };
+    const elsewhere = await w.entry(rename('elsewhere'), { parent: await w.entry(rename('never inscribed'), { push: false }), push: false });
+    for (const e of [altered, elsewhere, last]) publish(chain, e);
+    const r = await verifyOriginal(chain.evidence(w.did));
+    // Every inscription is listed, the entry has one label, and the ones after it are still looked up.
+    expect(r.bitcoin?.waiting).toHaveLength(521);
+    expect(r.entries.filter((e) => e.versionId === after[0].versionId)).toEqual([{ versionId: after[0].versionId, status: 'waiting' }]);
+    expect(labelOf(r, last)?.status).toBe('waiting');
+    expect(labelOf(r, elsewhere)?.status).toBe('ignored');
+  }, 30_000);
+});
+
 describe('a second valid anchor (P9.16)', () => {
   test('T9-013: its anchoring entry and what extends it on that sat are conflicting; what both share is accepted', async () => {
     const w = await World.create();
@@ -144,6 +213,31 @@ describe('one label for each entry (P7.19)', () => {
     chain.publish(SAT, anchoring(w, { entries: [base, other] }));
     const r = await verifyOriginal(chain.evidence(w.did));
     expect(r.entries.map((e) => [e.versionId, e.status]).sort()).toEqual([[base.versionId, 'accepted'], [anchor.versionId, 'accepted'], [x.versionId, 'accepted'], [other.versionId, 'ignored']].sort());
+  });
+
+  test('P5.4: a copy whose signature fails does not label the entry when another copy is undecided or accepted', async () => {
+    const { w, ed, anchor, chain } = await withEditor();
+    const x = await w.entry(rename('x'), { parent: anchor, by: ed, editor: true, push: false });
+    const y = await w.entry(rename('y'), { parent: anchor, push: false });
+    const spoiled = { ...y, proof: [{ ...(y.proof[0] as JsonObject), proofValue: (x.proof[0] as JsonObject).proofValue }] } as OgEntry;
+    const fails = (r: Awaited<ReturnType<typeof verifyOriginal>>) => r.diagnostics.filter((d) => d.code === 'entry-rejected').map((d) => d.item.id);
+
+    publish(chain, x);
+    publish(chain, spoiled);
+    const alone = await verifyOriginal(chain.evidence(w.did));
+    expect(labelOf(alone, y)?.status).toBe('rejected');
+    expect(fails(alone)).toEqual([y.versionId]);
+    publish(chain, y);
+    const both = await verifyOriginal(chain.evidence(w.did));
+    expect(both.entries.filter((e) => e.versionId === y.versionId)).toEqual([{ versionId: y.versionId, status: 'waiting' }]);
+    expect(fails(both)).toEqual([]);
+
+    const decided = new Chain();
+    decided.publish(SAT, anchoring(w));
+    for (const e of [spoiled, y]) publish(decided, e);
+    const accepted = await verifyOriginal(decided.evidence(w.did));
+    expect(accepted.entries.filter((e) => e.versionId === y.versionId)).toMatchObject([{ status: 'accepted' }]);
+    expect(fails(accepted)).toEqual([]);
   });
 });
 
