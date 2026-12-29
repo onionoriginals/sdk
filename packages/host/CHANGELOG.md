@@ -1,5 +1,25 @@
 # @originals/host
 
+## 0.4.1
+
+### Patch Changes
+
+- did:og shared host: refuse an entry signed by a key its signer has since removed, or after the signer or author DID was deactivated (P6.7).
+
+  `SharedHost` (`@originals/vh/og`), and `createOgRoutes` in `@originals/host` which uses it, could accept such an entry as the new head. They also stored any signer DID log a submission carried, unchecked, over the one held, so an older log could hide a key removal.
+
+  This is a patch so that `@originals/sdk` 6.2.0 and everything else on `^0.5.0` gets it. It does change one interface: a `HostStore` of your own must add `putSignerLog` and `getSignerLog`.
+
+  - A new entry with only historical authority is `rejected` under `P6.7`, with the reason `key-removed-since` or `did-deactivated-since`, and the head does not move. A genesis entry is held to the same rule.
+  - A supplied signer log is used only if it verifies from its genesis and extends the log held, or is the first that verifies. The logs a decision rests on are kept, for a refusal too, so the entry stays refused after a restart.
+  - Signer logs are now held for each Original and signer, not once for the whole host. `HostStore` gains `putSignerLog` and `getSignerLog` for them, which a store of your own must add; `ogFileStore` and `memoryHostStore` have them. What a store already holds under `putIdentity` is verified again and used only until an Original has a log of its own.
+  - An entry is refused if an earlier entry no longer verifies with the signer logs the host has (`P5.6`), or if a signer's log sent with it is over the version limit (`P14.13`); the versions up to the limit are kept and used from then on.
+
+  Supply an editor's log with the editor's own entry: one sent earlier, with the grant, is not kept, so a key removal it shows is not known yet either. Use one `SharedHost` per store.
+
+- Updated dependencies
+  - @originals/vh@0.5.1
+
 ## 0.4.0
 
 ### Minor Changes

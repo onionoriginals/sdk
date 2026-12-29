@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+      # Fix-only release cut from the commits vh 0.5.0 and host 0.4.0 came from,
+      # without what is waiting on main. This line exists on this branch only.
+      - release/shared-host-key-fix
 
 concurrency: release-${{ github.ref }}
 
