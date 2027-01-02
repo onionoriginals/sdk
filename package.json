@@ -45,7 +45,7 @@
     "@changesets/cli": "^3.0.3",
     "@commitlint/cli": "^21.2.4",
     "@commitlint/config-conventional": "^21.2.4",
-    "railway": "3.17.0",
+    "railway": "3.20.3",
     "turbo": "^2.11.13"
   },
   "overrides": {
