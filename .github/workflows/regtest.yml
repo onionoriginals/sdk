@@ -27,6 +27,13 @@ jobs:
         env:
           REGTEST_RECEIPT: regtest-receipt.json
           REGTEST_LOGS_DIR: regtest-logs
+      # The Print mainnet runbook's path on regtest: author --adopt, prepare at the live rate under
+      # --max-fee-rate, fund, broadcast, verify, then the Recovery sweeps (packages/sdk/scripts/og-anchor-regtest.ts).
+      - run: |
+          TOOLS="$HOME/.cache/originals-regtest/core31.1-ord0.29.0"
+          BITCOIND="$TOOLS/bitcoin-31.1/bin/bitcoind" ORD="$TOOLS/ord-0.29.0/ord" \
+            OG_REGTEST_RECEIPT="$GITHUB_WORKSPACE/regtest-receipt-og-print.json" bun scripts/og-anchor-regtest.ts --print
+        working-directory: packages/sdk
       - run: bun run --cwd apps/landing playwright-core install --with-deps chromium
       - run: bun run regtest:browser
         env:

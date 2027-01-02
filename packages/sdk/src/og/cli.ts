@@ -5,7 +5,7 @@
  * without an explicit confirmation, and never prints the author's keys.
  *
  *   originals-og keygen --out <key file>
- *   originals-og anchor <author|prepare|fund|broadcast|verify|run> --state <dir> --key <key file> --network <mainnet|signet|regtest> [options]
+ *   originals-og anchor <author|prepare|fund|broadcast|verify|run|sweep> --state <dir> --key <key file> --network <mainnet|signet|testnet|regtest> [options]   (testnet is testnet4)
  *   originals-og alias <inspect|unsigned|verify> --bundle <bundle.zip> [options]
  *   originals-og buyer --original <did:og> --sat <did:btco> --expected-outpoint <txid:vout> [--read-sats <comma list>] [--signer-logs <comma-separated paths>] [--json]
  *
@@ -18,17 +18,25 @@
  *
  * Options:
  *   --name <author name>          path segment: did:webvh:<SCID>:<domain>:authors:<name>   (author, run)
+ *   --adopt <did.jsonl URL>       author: use a DID already published at that URL instead of creating one;
+ *                                 the key file's assertion key must be that DID's assertion key
  *   --domain <domain>             default originals.build                                     (author, run)
  *   --file <path> --media-type <type> [--title <name>] [--body preview|full|none] [--preview <file>]
  *   --holder <address>            the ordinals-capable address that receives the sat      (prepare, run)
- *   --fee-rate <sat/vB> --postage <sats>
+ *   --fee-rate <sat/vB> --postage <sats>   default: the live rate (mempool.space hourFee) at prepare
+ *   --max-fee-rate <sat/vB>       stop, before signing or sending, when the rate is above this: prepare checks the
+ *                                 rate it locks in; fund and broadcast check that locked rate and the live rate
+ *                                 again (required on mainnet)
+ * Flags are `--flag value`; `--flag=value` and unknown flags are refused. `anchor run` is refused on mainnet.
  *   --esplora <url>               default mempool.space for the network
  *   --rpc-url <url> --rpc-auth <user:pass>   Bitcoin Core RPC instead of Esplora (regtest)
- *   --ord <url>                   ord 0.29.x explorer; default ordinals.com for the network
+ *   --ord <url>                   ord 0.29.x explorer (--index-sats); default ordinals.com on mainnet, required elsewhere
  *   --out <path>                  where verify writes last-run.json (default <state>/last-run.json)
  *   --min-confirmations <n>       confirmations of the final reveal verify waits for (default 6, so the publication
  *                                 history meets the transfer check's depth, P7.22; the sat transfer is not checked)
  *   --yes                         do not ask before signing (never used for mainnet by default)
+ *   --to <address> [--send]       sweep (recovery): send what the funding address holds to <address>; without
+ *                                 --send it only shows the transaction. Refused once a commit was sent.
  */
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -36,16 +44,39 @@ import { createInterface } from "node:readline/promises";
 import { parseBtco, presentationWarnings, type BitcoinNetwork, type BodyMode } from "@originals/vh/og";
 import { CoreRpcBackend, EsploraBackend, MEMPOOL_SPACE, ORD_EXPLORER, OrdExplorer, type ChainBackend } from "./chain.js";
 import { generateKeyFile } from "./keys.js";
-import { stepAuthor, stepBroadcast, stepFund, stepPrepare, stepVerify, type Ctx } from "./anchor.js";
+import { stepAdoptAuthor, stepAuthor, stepBroadcast, stepFund, stepPrepare, stepSweep, stepVerify, type Ctx } from "./anchor.js";
 import { checkBuyer, type BuyerCheck } from "./buyer.js";
 import { aliasSigningRequest, bundleEvidence, checkBundleAlias, describeAliasCheck, inspectBundle } from "./alias.js";
 
-function args(argv: string[]): { positional: string[]; flags: Map<string, string | true> } {
+/**
+ * Every flag this command reads. Anything else stops the command before it does anything: a misspelt
+ * safety flag (e.g. `--max-feerate`) must never be silently ignored.
+ */
+export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
+  // anchor
+  "state", "key", "network", "name", "adopt", "domain", "file", "media-type", "title", "body", "preview", "holder",
+  "fee-rate", "postage", "max-fee-rate", "esplora", "rpc-url", "rpc-auth", "ord", "out", "min-confirmations", "yes",
+  "to", "send", "poll-ms",
+  // buyer
+  "original", "sat", "expected-outpoint", "read-sats", "signer-logs", "json",
+  // alias
+  "bundle", "alias", "entry", "alias-log", "time",
+]);
+
+/**
+ * `--flag value` or a bare `--flag`. A word after a flag is its value; `--flag=value` is refused (it would
+ * otherwise read as an unknown flag named "flag=value"), and so is any flag not in KNOWN_FLAGS.
+ */
+export function args(argv: string[]): { positional: string[]; flags: Map<string, string | true> } {
   const positional: string[] = [];
   const flags = new Map<string, string | true>();
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith("--")) {
+      const name = a.slice(2);
+      const equals = name.indexOf("=");
+      if (equals !== -1) throw new Error(`write --${name.slice(0, equals)} <value> (a space, not "=")`);
+      if (!KNOWN_FLAGS.has(name)) throw new Error(`unknown flag ${a}`);
       const next = argv[i + 1];
       if (next === undefined || next.startsWith("--")) flags.set(a.slice(2), true);
       else {
@@ -63,10 +94,16 @@ function need(flags: Map<string, string | true>, name: string): string {
   return v;
 }
 
+function positiveNumber(v: string | true | undefined, name: string): number {
+  const n = Number(v);
+  if (typeof v !== "string" || !Number.isFinite(n) || n <= 0) throw new Error(`${name} needs a positive number of sat/vB`);
+  return n;
+}
+
 export function backendsFrom(flags: Map<string, string | true>, network: BitcoinNetwork): { chain: ChainBackend; ord: OrdExplorer } {
   const rpc = flags.get("rpc-url");
   let chain: ChainBackend;
-  if (typeof rpc === "string") chain = new CoreRpcBackend(rpc, need(flags, "rpc-auth"), Number(flags.get("fee-rate") ?? 2));
+  if (typeof rpc === "string") chain = new CoreRpcBackend(rpc, need(flags, "rpc-auth"), flags.has("fee-rate") ? positiveNumber(flags.get("fee-rate"), "--fee-rate") : 2);
   else {
     const esplora = flags.get("esplora");
     const base = typeof esplora === "string" ? esplora : network === "regtest" ? undefined : MEMPOOL_SPACE[network];
@@ -75,7 +112,7 @@ export function backendsFrom(flags: Map<string, string | true>, network: Bitcoin
   }
   const ordUrl = flags.get("ord");
   const ordBase = typeof ordUrl === "string" ? ordUrl : ORD_EXPLORER[network];
-  if (!ordBase) throw new Error("regtest needs --ord <url of an ord 0.29.x server>");
+  if (!ordBase) throw new Error(`${network} needs --ord <url of an ord 0.29.x server run with --index-sats>; there is no public default for it`);
   return { chain, ord: new OrdExplorer(ordBase.replace(/\/$/, "")) };
 }
 
@@ -91,11 +128,17 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "alias") return aliasCommand(step, flags);
   if (command === "buyer") return buyerCommand(flags);
   if (command !== "anchor" || !step) {
-    console.error("usage: originals-og keygen --out <file> | originals-og buyer --original <did:og> --sat <did:btco> --expected-outpoint <txid:vout> ... | originals-og anchor <author|prepare|fund|broadcast|verify|run> --state <dir> --key <file> --network <network> ... | originals-og alias <inspect|unsigned|verify> --bundle <zip> ...");
+    console.error("usage: originals-og keygen --out <file> | originals-og buyer --original <did:og> --sat <did:btco> --expected-outpoint <txid:vout> ... | originals-og anchor <author|prepare|fund|broadcast|verify|run|sweep> --state <dir> --key <file> --network <network> ... | originals-og alias <inspect|unsigned|verify> --bundle <zip> ...");
     return 2;
   }
   const network = need(flags, "network") as BitcoinNetwork;
   if (!["mainnet", "signet", "testnet", "regtest"].includes(network)) throw new Error(`unknown network ${network}`);
+  // Mainnet: checked before any network read, key read or state change.
+  if (network === "mainnet") {
+    if (step === "run") throw new Error("anchor run is refused on mainnet: run author, prepare, fund, broadcast and verify one at a time (docs/release/print-mainnet-runbook.md)");
+    if (!flags.has("max-fee-rate")) throw new Error("--max-fee-rate <sat/vB> is required on mainnet");
+    positiveNumber(flags.get("max-fee-rate"), "--max-fee-rate");
+  }
   const answers = confirmations(process.stdin, process.stdout, { mainnet: network === "mainnet" });
   const yes = flags.get("yes") === true;
   const ctx: Ctx = {
@@ -109,26 +152,33 @@ export async function main(argv: string[]): Promise<number> {
         if (yes && network !== "mainnet") return true;
         return answers.confirm(q);
       },
-      // D24: never answered by --yes or by anything typed before the warning was shown. A terminal holds
-      // an unfinished line until Enter, so only a code printed with the warning can confirm it.
-      confirmRouteWarning: (q) => answers.confirm(q, { fresh: true, expect: randomBytes(3).toString("hex") }),
+      // D24: the per-prompt code also excludes unfinished lines still held by the terminal driver.
+      confirmRouteWarning: answers.confirmCode,
+      confirmBroadcast: answers.confirmCode,
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     },
     pollMs: Number(flags.get("poll-ms") ?? 15_000),
+    ...(flags.has("max-fee-rate") ? { maxFeeRate: positiveNumber(flags.get("max-fee-rate"), "--max-fee-rate") } : {}),
   };
+  // --fee-rate with no value (or not a positive number) is an error, never Number(true) === 1.
+  const feeRateFlag = () => (flags.has("fee-rate") ? positiveNumber(flags.get("fee-rate"), "--fee-rate") : undefined);
   const prepare = () => stepPrepare(ctx, {
     file: need(flags, "file"), mediaType: need(flags, "media-type"), name: flags.get("title") as string | undefined,
     body: flags.get("body") as BodyMode | undefined, previewFile: flags.get("preview") as string | undefined,
-    holder: need(flags, "holder"), feeRate: flags.has("fee-rate") ? Number(flags.get("fee-rate")) : undefined,
+    holder: need(flags, "holder"), feeRate: feeRateFlag(),
     postage: flags.has("postage") ? BigInt(flags.get("postage") as string) : undefined,
   });
   const verifyOpts = () => ({ out: flags.get("out") as string | undefined, minConfirmations: flags.has("min-confirmations") ? Number(flags.get("min-confirmations")) : undefined });
-  const author = () => stepAuthor(ctx, { name: need(flags, "name"), domain: flags.get("domain") as string | undefined });
+  // --adopt <did.jsonl URL>: sign as an author DID already published (its key file must hold its assertion key).
+  const author = () => typeof flags.get("adopt") === "string"
+    ? stepAdoptAuthor(ctx, flags.get("adopt") as string)
+    : stepAuthor(ctx, { name: need(flags, "name"), domain: flags.get("domain") as string | undefined });
   try {
     if (step === "author") await author();
     else if (step === "prepare") await prepare();
     else if (step === "fund") await stepFund(ctx, { yes: yes && network !== "mainnet" });
     else if (step === "broadcast") await stepBroadcast(ctx);
+    else if (step === "sweep") await stepSweep(ctx, { to: need(flags, "to"), feeRate: feeRateFlag(), send: flags.get("send") === true });
     else if (step === "verify") return (await stepVerify(ctx, verifyOpts())).passed ? 0 : 1;
     else if (step === "run") {
       await author();
@@ -219,11 +269,9 @@ export async function aliasCommand(step: string | undefined, flags: Map<string, 
 /**
  * Answers to the command's confirmations, one line each. Lines that arrive while a step is still
  * waiting (for the funding output, say) are kept for the next question, and the end of input is a
- * "no", never an error. On mainnet every answer has to be typed at a terminal after its question is
- * shown: piped input and lines typed ahead are refused, so nothing confirms a mainnet broadcast but a
- * person reading the question. A question asked with `{fresh: true}` (a routing warning, P5.13) gets
- * the same treatment on every network. With `expect`, only that exact text answers it: a code printed
- * with the question cannot have been typed before it, even at a terminal that holds an unfinished line.
+ * "no", never an error. On mainnet we require a terminal and discard already received lines. A question
+ * asked with `{fresh: true}` also discards buffered input on other networks. `confirmCode` uses a fresh
+ * challenge for routing warnings (P5.13) and mainnet broadcast, including on terminals that hold unfinished lines.
  */
 export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }, output: NodeJS.WritableStream, options: { mainnet: boolean }) {
   const rl = createInterface({ input, terminal: false });
@@ -256,23 +304,25 @@ export function confirmations(input: NodeJS.ReadableStream & { isTTY?: boolean }
     waiting?.(null);
     waiting = undefined;
   });
+  async function confirm(question: string, ask: { fresh?: boolean; expect?: string } = {}): Promise<boolean> {
+    if (options.mainnet && !input.isTTY) {
+      output.write(`${question}\nOn mainnet the answer has to be typed at a terminal; standard input is not one, so this is a no.\n`);
+      return false;
+    }
+    if (options.mainnet || ask.fresh) {
+      // Discard whole or partial lines already received before showing the prompt.
+      queued.length = 0;
+      skipPartial = partial;
+    }
+    const expected = ask.expect ?? "yes";
+    output.write(`${question} Type "${expected}" to continue: `);
+    const line = queued.length > 0 ? queued.shift()! : ended ? null : await new Promise<string | null>((r) => { waiting = r; });
+    if (line === null) output.write("\n(no answer: input ended)\n");
+    return line?.trim() === expected;
+  }
   return {
-    async confirm(question: string, ask: { fresh?: boolean; expect?: string } = {}): Promise<boolean> {
-      if (options.mainnet && !input.isTTY) {
-        output.write(`${question}\nOn mainnet the answer has to be typed at a terminal; standard input is not one, so this is a no.\n`);
-        return false;
-      }
-      if (options.mainnet || ask.fresh) {
-        // Typed ahead of the question, whole lines or a partial one: not an answer to it.
-        queued.length = 0;
-        skipPartial = partial;
-      }
-      const expected = ask.expect ?? "yes";
-      output.write(`${question} Type "${expected}" to continue: `);
-      const line = queued.length > 0 ? queued.shift()! : ended ? null : await new Promise<string | null>((r) => { waiting = r; });
-      if (line === null) output.write("\n(no answer: input ended)\n");
-      return line?.trim() === expected;
-    },
+    confirm,
+    confirmCode: (question: string) => confirm(question, { fresh: true, expect: randomBytes(3).toString("hex") }),
     close: () => rl.close(),
   };
 }

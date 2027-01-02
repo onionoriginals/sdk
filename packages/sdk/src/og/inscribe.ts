@@ -142,3 +142,33 @@ export function signChain(input: Omit<PlanInput, "postage"> & { funding: Prev })
 }
 
 export const hex = { encode: bytesToHex, decode: hexToBytes };
+
+/**
+ * Recovery: spend every given output at the funding address (a key-path P2TR of `secret`) to `to`, one
+ * output, paying `feeRate`. For a funding that will not be inscribed (aborted, short, or a taken sat).
+ */
+export function sweepTx(opts: { secret: Uint8Array; network: BitcoinNetwork; inputs: Prev[]; to: string; feeRate: number }): { hex: string; txid: string; amount: bigint; fee: bigint; vsize: number } {
+  const net = scureNetwork(opts.network);
+  const pub = schnorr.getPublicKey(opts.secret);
+  const own = btc.p2tr(pub, undefined, net);
+  const to = checkAddress(opts.to, opts.network);
+  // On mainnet the swept output may carry an inscribed sat (a taken sat): only a taproot ordinals address.
+  if (opts.network === "mainnet" && !/^bc1p/.test(opts.to)) throw new Error(`the destination ${opts.to} is not a taproot (bc1p…) address; on mainnet a sweep goes only to an ordinals wallet's taproot address`);
+  if (bytesToHex(to) === bytesToHex(own.script)) throw new Error("the destination is the funding address itself");
+  if (!opts.inputs.length) throw new Error("nothing to sweep: the funding address holds no outputs");
+  const total = opts.inputs.reduce((a, u) => a + u.amount, 0n);
+  const build = (amount: bigint) => {
+    const tx = new btc.Transaction();
+    for (const u of opts.inputs) tx.addInput({ txid: u.txid, index: u.vout, witnessUtxo: { script: own.script, amount: u.amount }, tapInternalKey: pub });
+    tx.addOutput({ script: to, amount });
+    tx.sign(opts.secret);
+    tx.finalize();
+    return tx;
+  };
+  const vsize = build(total - 1n).vsize;
+  const fee = BigInt(Math.ceil(vsize * opts.feeRate));
+  const amount = total - fee;
+  if (amount < 546n) throw new Error(`the outputs hold ${total} sats; after a ${fee}-sat fee too little is left to send`);
+  const tx = build(amount);
+  return { hex: tx.hex, txid: tx.id, amount, fee, vsize: tx.vsize };
+}

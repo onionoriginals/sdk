@@ -75,7 +75,7 @@
     "bench:clock": "bun scripts/bench-inscription-clock.ts",
     "lint": "eslint \"src/**/*.ts\"",
     "format": "prettier --write \"src/**/*.ts\"",
-    "regtest:og": "bun scripts/og-anchor-regtest.ts && bun scripts/og-anchor-regtest.ts --image && bun scripts/og-anchor-regtest.ts --large && bun scripts/og-vector-regtest.ts"
+    "regtest:og": "bun scripts/og-anchor-regtest.ts && bun scripts/og-anchor-regtest.ts --image && bun scripts/og-anchor-regtest.ts --large && bun scripts/og-anchor-regtest.ts --print && bun scripts/og-vector-regtest.ts"
   },
   "keywords": [
     "originals",
