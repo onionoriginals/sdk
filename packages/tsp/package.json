@@ -37,7 +37,7 @@
   },
   "dependencies": {
     "@originals/vh": "workspace:*",
-    "@hpke/chacha20poly1305": "^1.7.5",
+    "@hpke/chacha20poly1305": "^1.8.1",
     "@hpke/core": "^1.7.5",
     "@hpke/dhkem-x25519": "^1.8.0",
     "@noble/curves": "^2.2.0",
