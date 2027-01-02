@@ -59,8 +59,10 @@ async function twoKeyAuthor(now: Date, opts: { witnessed?: boolean } = {}) {
   });
   const evidence: AuthorDidEvidence = { did: authorDid, log: serializeLog([genesis]), ...(await prunedWitness(genesis)) };
   /** v2 of the author DID: key 0 removed, or the DID deactivated. */
-  async function rotate(at: Date, opts: { deactivate?: boolean } = {}): Promise<AuthorDidEvidence> {
-    const v2 = await appendEntry(genesis, {
+  async function rotate(at: Date, opts: { deactivate?: boolean; after?: AuthorDidEvidence } = {}): Promise<AuthorDidEvidence> {
+    const prior = opts.after?.log;
+    const prefix = typeof prior === 'string' ? prior.trimEnd().split('\n').map((line) => JSON.parse(line) as LogEntry) : [genesis];
+    const v2 = await appendEntry(prefix.at(-1)!, {
       versionTime: new Date(Math.floor(at.getTime() / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z'),
       parameters: opts.deactivate ? { deactivated: true, updateKeys: [] } : {},
       state: {
@@ -71,7 +73,7 @@ async function twoKeyAuthor(now: Date, opts: { witnessed?: boolean } = {}) {
       },
       sign: signWith(update, { cryptosuite: 'eddsa-jcs-2022', verificationMethod: `did:key:${update.publicKeyMultibase}#${update.publicKeyMultibase}` }),
     });
-    return { did: authorDid, log: serializeLog([genesis, v2]), ...(await prunedWitness(v2)) };
+    return { did: authorDid, log: serializeLog([...prefix, v2]), ...(await prunedWitness(v2)) };
   }
   return { evidence, rotate, ...key(0), second: key(1) };
 }
@@ -451,7 +453,7 @@ describe('review of the shared-host route (C1, C4, C6, C7, R4, P1, P4)', () => {
     const res = await env.post({ original: env.did, entry: thief.line, resources: { [resourceDigest(MINE)]: MINE }, identities: [env.author.evidence] });
     expect(res.status).toBe(422);
     // The host refuses an entry that is historically authorized only (P7.9), not one it cannot call current (P7.10).
-    expect(await res.json()).toMatchObject({ error: 'entry_historically_authorized_only', reason: 'key-not-in-latest-signer-document' });
+    expect(await res.json()).toMatchObject({ error: 'entry_historically_authorized_only', rule: 'P6.7', reason: 'key-removed-since', reasonDetail: 'key-not-in-latest-signer-document' });
     expect(env.hostedLines()).toEqual(before);
   });
 
@@ -462,7 +464,43 @@ describe('review of the shared-host route (C1, C4, C6, C7, R4, P1, P4)', () => {
     const thief = await env.edit(env.a, MINE, env.author);
     const res = await env.post({ original: env.did, entry: thief.line, resources: { [resourceDigest(MINE)]: MINE }, identities: [env.author.evidence] });
     expect(res.status).toBe(422);
-    expect(await res.json()).toMatchObject({ error: 'entry_historically_authorized_only', reason: 'author-did-deactivated' });
+    expect(await res.json()).toMatchObject({ error: 'entry_historically_authorized_only', rule: 'P6.7', reason: 'did-deactivated-since', reasonDetail: 'author-did-deactivated' });
+  });
+
+  test('T6-031: landing adapter stores a normal draft refused after its signing key was retired', async () => {
+    const env = await rotated(false);
+    const draft = await env.edit(env.b, MINE);
+    const before = env.hostedLines();
+    expect((await env.h.fetchAs(SUB)(new Request(`http://app.local/api/originals/host/${encodeURIComponent(env.didPath)}`, { method: 'PUT', body: env.v2.log as string }))).status).toBe(200);
+    const result = await env.b.submit(draft, env.hostB);
+    expect(result).toMatchObject({ status: 'historical-authority', hostHead: draft.parent, reason: 'key-removed-since',
+      refused: { line: draft.line, historicalAuthorityReason: 'key-removed-since' } });
+    expect(await env.b.pending(env.did)).toBeUndefined();
+    expect((await env.b.refused(env.did))[0].draft.bytes.get(resourceDigest(MINE))).toEqual(MINE);
+    expect(env.hostedLines()).toEqual(before);
+  });
+
+  test('T6-031: refusal uses the same held-signing-evidence generation as the final admission check', async () => {
+    const env = await rotated(false);
+    const draft = await env.edit(env.b, MINE);
+    const closed = await env.author.rotate(new Date(START + 3000), { deactivate: true, after: env.v2 });
+    const real = createOriginalsStore({ dataDir: env.h.dataDir });
+    real.saveBytes(SUB, env.didPath, enc(env.v2.log as string), 'application/jsonl');
+    let reads = 0;
+    const now = () => {
+      // First read precedes the identity snapshot. The second is the final verifier call.
+      if (++reads === 2) real.saveBytes(SUB, env.didPath, enc(closed.log as string), 'application/jsonl');
+      return Date.now();
+    };
+    const before = env.hostedLines();
+    const parsed = parseSubmission(encodeSubmission({ original: env.did, entry: draft.line,
+      resources: { [resourceDigest(MINE)]: MINE }, identities: [env.author.evidence] }));
+    if ('http' in parsed) throw new Error('expected a submission');
+    const res = await createSharedSaves({ store: real, now }).submit(env.siteKey, parsed, OWNER);
+    expect(reads).toBeGreaterThan(2);
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject({ result: 'rejected', rule: 'P6.7', reason: 'did-deactivated-since' });
+    expect(env.hostedLines()).toEqual(before);
   });
 
   test('once hosted, the asset log changes only through the verifying submit route: a PUT that extends it is refused (C4)', async () => {

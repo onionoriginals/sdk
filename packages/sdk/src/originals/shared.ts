@@ -46,10 +46,13 @@ export interface Submission {
   parents?: Array<{ did: string; log: string }>;
 }
 
-/** What a shared host answers. Any other outcome (an invalid entry, an outage) is an error the transport throws. */
+export type HistoricalAuthorityReason = "key-removed-since" | "did-deactivated-since";
+
+/** Definitive save outcomes. Other invalid requests and transport failures are errors, not refusals that may be recorded as final. */
 export type HostAnswer =
   | { status: "accepted" | "already-accepted"; checkpoint: string; head: string }
-  | { status: "stale-parent"; head: string };
+  | { status: "stale-parent"; head: string }
+  | { status: "historical-authority"; reason: HistoricalAuthorityReason; head?: string };
 
 export interface SharedHost {
   submit(submission: Submission): Promise<HostAnswer>;

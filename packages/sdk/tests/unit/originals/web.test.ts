@@ -272,11 +272,17 @@ describe("the shared-host transport (P6.7, P6.8)", () => {
     expect(JSON.parse(encodeSubmission(base))).not.toHaveProperty("parents");
   });
 
-  test("readHostAnswer: 200 accepted or already accepted, 409 stale parent, anything else refused", () => {
+  test("readHostAnswer distinguishes definitive historical and stale refusals from errors", () => {
     expect(readHostAnswer(200, { status: "accepted", checkpoint: "2-a", head: "2-a" })).toEqual({ status: "accepted", checkpoint: "2-a", head: "2-a" });
     expect(readHostAnswer(200, { status: "already-accepted", checkpoint: "2-a", head: "3-b" }).status).toBe("already-accepted");
     expect(readHostAnswer(409, { status: "stale-parent", head: "3-b" })).toEqual({ status: "stale-parent", head: "3-b" });
-    for (const [status, body] of [[409, { status: "accepted" }], [200, { status: "stale-parent" }], [403, { error: "forbidden" }], [507, { error: "store_full" }], [500, "oops"]] as const) {
+    const historical = { error: "entry_historically_authorized_only", reason: "key-not-in-latest-signer-document" };
+    expect(readHostAnswer(422, historical)).toEqual({ status: "historical-authority", reason: "key-removed-since" });
+    expect(readHostAnswer(422, { ...historical, result: "rejected", rule: "P6.7", head: "2-a", reason: "key-removed-since", reasonDetail: historical.reason }))
+      .toEqual({ status: "historical-authority", reason: "key-removed-since", head: "2-a" });
+    expect(readHostAnswer(422, { result: "rejected", rule: "P6.7", reason: "key-removed-since" }))
+      .toEqual({ status: "historical-authority", reason: "key-removed-since" });
+    for (const [status, body] of [[422, { ...historical, reason: "" }], [422, { ...historical, reason: "inherited-grant-revoked" }], [422, { ...historical, head: 3 }], [422, { error: "entry_invalid", reason: historical.reason }], [500, historical], [409, { status: "accepted" }], [200, { status: "stale-parent" }], [403, { error: "forbidden" }], [507, { error: "store_full" }], [500, "oops"]] as const) {
       const e = (() => { try { readHostAnswer(status, body); } catch (x) { return x; } })() as SubmitRefusedError;
       expect(e).toBeInstanceOf(SubmitRefusedError);
       expect([e.code, e.status, e.body]).toEqual(["SUBMIT_REFUSED", status, body]);

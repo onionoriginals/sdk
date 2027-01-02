@@ -17,6 +17,7 @@ import {
   type SharedHost,
   type SigningRequest,
   type Submission,
+  type StoredPending,
 } from "../../../src/originals/index.js";
 import { Author, bytes, clock, seed } from "./helpers.js";
 
@@ -50,6 +51,37 @@ class FakeHost implements SharedHost {
   }
 }
 
+test("historical authority refusal becomes durable before pending cleanup; transient failures remain pending", async () => {
+  class InterruptCleanup extends MemoryStore {
+    failCleanup = true;
+    override putPending(did: string, pending: StoredPending | null): Promise<void> {
+      return pending === null && this.failCleanup ? Promise.reject(new Error("interrupted pending cleanup")) : super.putPending(did, pending);
+    }
+  }
+  const store = new InterruptCleanup();
+  const { author, signer, b, did, parent, host } = await twoDevices(store);
+  const mine = await b.sign(await b.prepareEdit(did, { parent, name: "Harbor, revised", author }), signer);
+  const reason = "key-removed-since";
+  const historical: SharedHost = {
+    accepted: () => host.accepted(),
+    async submit() { return { status: "historical-authority", head: parent, reason }; },
+  };
+  const unavailable: SharedHost = {
+    accepted: () => host.accepted(),
+    async submit() { throw new Error("transport unavailable"); },
+  };
+  await expect(b.submit(mine, unavailable)).rejects.toThrow("transport unavailable");
+  expect((await b.pending(did))?.line).toBe(mine.line);
+  expect(await b.refused(did)).toHaveLength(0);
+  await expect(b.submit(mine, historical)).rejects.toThrow("interrupted pending cleanup");
+  // A fresh SDK sees persisted refusal even if power failed before pending cleanup.
+  const restarted = OriginalsSDK.create({ store });
+  expect((await store.getPending(did))?.entry).toBe(mine.line);
+  expect(await restarted.pending(did)).toBeUndefined();
+  expect((await restarted.refused(did))[0]).toMatchObject({ line: mine.line, historicalAuthorityReason: reason, hostHead: parent });
+  await rejects(restarted.submit(mine, historical), "unauthorized-key", "CANDIDATE_REFUSED");
+});
+
 async function rejects(promise: Promise<unknown>, category: string, code?: string) {
   let caught: unknown;
   try {
@@ -63,12 +95,11 @@ async function rejects(promise: Promise<unknown>, category: string, code?: strin
 }
 
 /** Two devices of one author with the same Original at the same checkpoint, and a host holding it. */
-async function twoDevices() {
+async function twoDevices(storeB = new MemoryStore()) {
   const alice = await Author.create([{ fragment: "orig", secret: KEY }]);
   const author = alice.ref("orig");
   const signer = alice.signer("orig", KEY);
   const a = OriginalsSDK.create({ store: new MemoryStore(), authors: [alice.evidence()], clock: clock() });
-  const storeB = new MemoryStore();
   const b = OriginalsSDK.create({ store: storeB, authors: [alice.evidence()], clock: clock(Date.parse("2026-10-18T12:00:00.100Z")) });
   const created = await a.create({ name: "Harbor at dawn", resource: { mediaType: "image/jpeg", bytes: B1 }, author, signer });
   if (created.kind !== "original") throw new Error("expected an Original");
@@ -300,5 +331,374 @@ describe("review of the shared-host PR (C3, P2, committed candidates)", () => {
     await rejects(env.b.submit(candidate, env.host), "fork", "HOST_DIVERGES");
     expect(await env.b.refused(env.did)).toEqual([]);
     expect((await env.b.get(env.did)).checkpoint).toBe(committed.original.checkpoint);
+  });
+
+  /** B commits X and then Y locally; a host then refuses X for historical authority (T6-032). */
+  async function committedRefusal() {
+    const env = await twoDevices();
+    const x = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, resource: { bytes: MINE }, author: env.author }), env.signer);
+    await env.b.commit(await env.b.prepareEdit(env.did, { parent: env.parent, resource: { bytes: MINE }, author: env.author }), env.signer);
+    const xLine = (await env.b.committedLog(env.did)).trimEnd().split("\n").at(-1)!;
+    const xEntry = parseJson(xLine) as unknown as typeof x.entry;
+    const committedX = { ...x, entry: xEntry, line: xLine, versionId: (xEntry as unknown as { versionId: string }).versionId };
+    const y = await env.b.edit(env.did, { parent: committedX.versionId, name: "Harbor, after X", author: env.author, signer: env.signer });
+    let sent = 0;
+    const refusing: SharedHost = {
+      accepted: (did) => env.host.accepted(did),
+      async submit() { sent++; return { status: "historical-authority", head: env.parent!, reason: "key-removed-since" }; },
+    };
+    const answer = await env.b.submit(committedX, refusing);
+    return { ...env, x: committedX, yId: y.original.checkpoint, refusing, answer, sent: () => sent };
+  }
+
+  test("T6-032: a committed entry refused for historical authority stays local, labelled refused, and is not presented as accepted (P6.8, D25)", async () => {
+    const r = await committedRefusal();
+    expect(r.answer).toMatchObject({ status: "historical-authority", hostHead: r.parent, reason: "key-removed-since" });
+    const [kept] = await r.b.refused(r.did);
+    expect(kept).toMatchObject({ versionId: r.x.versionId, line: r.x.line, historicalAuthorityReason: "key-removed-since", blocked: [r.yId] });
+    // Only the submitted entry is refused by the host; its descendant is blocked by that refusal.
+    expect((await r.b.refused(r.did)).map((k) => k.versionId)).toEqual([r.x.versionId]);
+    // Preserved in local history with unchanged bytes: X in its refusal record, Y beside it as blocked.
+    const [record] = await r.storeB.getRefused(r.did);
+    expect(record.entry).toBe(r.x.line);
+    expect(record.descendants?.length).toBe(1);
+    expect(JSON.parse(record.descendants![0]).versionId).toBe(r.yId);
+    // Not an ordinary fork branch: P6.6 reporting is unchanged.
+    expect((await r.storeB.getBranches(r.did)).some((log) => log.includes(r.x.line))).toBe(false);
+    expect((await r.b.get(r.did)).report.fork).toBeNull();
+    expect((await r.b.get(r.did)).report.validAsOf).not.toBeNull();
+    // The main line is the host's head: X and Y are not presented as accepted.
+    expect((await r.b.get(r.did)).checkpoint).toBe(r.parent);
+    expect(await r.b.pending(r.did)).toBeUndefined();
+  });
+
+  test("T6-032: a refused committed entry is left out of bundles and publication, and nothing is built on it (P6.8, D25)", async () => {
+    const r = await committedRefusal();
+    const packaged = readEvidence((await r.b.package(r.did)).bytes).log;
+    expect(packaged.includes(r.x.line)).toBe(false);
+    expect(packaged.includes(r.yId)).toBe(false);
+    expect((await r.b.committedLog(r.did)).includes(r.x.line)).toBe(false);
+    await rejects(r.b.package(r.did, { checkpoint: r.x.versionId }), "incomplete-evidence");
+    await rejects(r.b.package(r.did, { checkpoint: r.yId }), "incomplete-evidence");
+    await rejects(r.b.prepareEdit(r.did, { parent: r.yId, name: "on Y", author: r.author }), "stale-parent");
+    await rejects(r.b.prepareEdit(r.did, { parent: r.x.versionId, name: "on X", author: r.author }), "stale-parent");
+  });
+
+  test("T6-032: the refused entry is never sent again, and reconciliation starts from the host's head (P6.8, D25)", async () => {
+    const r = await committedRefusal();
+    await rejects(r.b.submit(r.x, r.refusing), "unauthorized-key", "CANDIDATE_REFUSED");
+    expect(r.sent()).toBe(1);
+    const reconciled = await r.b.reconcile(r.did, { host: r.host, refused: r.x.versionId, author: r.author, signer: r.signer, change: { resource: { bytes: MINE } } });
+    expect(reconciled.status).toBe("accepted");
+    const head = (await r.b.get(r.did)).checkpoint;
+    const headEntry = parseJson((await r.b.committedLog(r.did)).trimEnd().split("\n").at(-1)!) as unknown as { versionId: string; parameters?: unknown };
+    expect(headEntry.versionId).toBe(head);
+    expect((await r.b.committedLog(r.did)).includes(r.x.line)).toBe(false);
+    expect((await r.b.refused(r.did))[0].reconciledAs).toBe(head);
+    // The refused line is not a competing branch of the reconciled history (P6.6 unchanged).
+    const view = await r.b.get(r.did);
+    expect(view.report.fork).toBeNull();
+    expect(view.report.validAsOf).not.toBeNull();
+  });
+
+  test("T6-032: the refusal persists, and a store a crash left with the refused entry on its main line is repaired on read (P6.8, D25)", async () => {
+    const r = await committedRefusal();
+    const reopened = OriginalsSDK.create({ store: r.storeB, authors: [r.alice.evidence()] });
+    const [again] = await reopened.refused(r.did);
+    expect(again.historicalAuthorityReason).toBe("key-removed-since");
+    // The refused entry's held resource bytes stay retrievable (D25).
+    for (const [digest, bytes] of again.draft.bytes) expect(await reopened.resourceBytes(digest)).toEqual(bytes);
+    expect(again.draft.bytes.size).toBeGreaterThan(0);
+    // The descendant too: its exact signed line, naming the refused entry as its blocker (T6-032).
+    expect(again.blocked).toEqual([r.yId]);
+    expect(JSON.parse(again.blockedLines[0]).versionId).toBe(r.yId);
+    expect((await reopened.get(r.did)).checkpoint).toBe(r.parent);
+    // As if the process stopped after recording the refusal, before the main line moved.
+    const [record] = await r.storeB.getRefused(r.did);
+    const full = `${(await r.b.committedLog(r.did))}${record.entry}\n${record.descendants!.join("\n")}\n`;
+    await r.storeB.commit(r.did, { expectedHead: r.parent, log: full });
+    const afterCrash = OriginalsSDK.create({ store: r.storeB, authors: [r.alice.evidence()] });
+    // Committing the refused draft again is a refusal, never a duplicate.
+    const [kept] = await afterCrash.refused(r.did);
+    await rejects(afterCrash.commit(kept.draft, r.signer), "unauthorized-key", "CANDIDATE_REFUSED");
+    await r.storeB.commit(r.did, { expectedHead: (await afterCrash.get(r.did)).checkpoint, log: full });
+    const afterCrash2 = OriginalsSDK.create({ store: r.storeB, authors: [r.alice.evidence()] });
+    expect((await afterCrash2.get(r.did)).checkpoint).toBe(r.parent);
+    expect(readEvidence((await afterCrash2.package(r.did)).bytes).log.includes(r.x.line)).toBe(false);
+  });
+
+  test("review: overlapping submits of one candidate never leave it both refused and committed (P6.8)", async () => {
+    const { b, did, parent, author, signer, host } = await twoDevices();
+    const mine = await b.sign(await b.prepareEdit(did, { parent, name: "Harbor, overlapping", author }), signer);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const refusing: SharedHost = {
+      accepted: () => host.accepted(),
+      async submit() { await gate; return { status: "historical-authority", head: parent, reason: "key-removed-since" }; },
+    };
+    const accepting: SharedHost = {
+      accepted: () => host.accepted(),
+      async submit() { return { status: "accepted", checkpoint: mine.versionId, head: mine.versionId }; },
+    };
+    const first = b.submit(mine, refusing);
+    const second = b.submit(mine, accepting);
+    release();
+    const results = await Promise.allSettled([first, second]);
+    expect(results[0].status).toBe("fulfilled");
+    expect(results[1].status).toBe("rejected");
+    expect((await b.get(did)).checkpoint).toBe(parent);
+    expect(await b.refused(did)).toHaveLength(1);
+  });
+
+  test("review: an acceptance naming the candidate's parent as the head is refused, and nothing is committed", async () => {
+    const { b, did, parent, author, signer } = await twoDevices();
+    const candidate = await b.sign(await b.prepareEdit(did, { parent, name: "x", author }), signer);
+    const impossible: SharedHost = { submit: () => Promise.resolve({ status: "accepted", checkpoint: candidate.versionId, head: parent! }), accepted: () => Promise.reject(new Error("unused")) };
+    await rejects(b.submit(candidate, impossible), "invalid-evidence", "HOST_ANSWER_INVALID");
+    expect((await b.get(did)).checkpoint).toBe(parent);
+  });
+
+  test("review: a host that commits to the same Original while answering cannot deadlock the SDK", async () => {
+    const { b, did, parent, author, signer, host } = await twoDevices();
+    const mine = await b.sign(await b.prepareEdit(did, { parent, name: "Harbor, sent", author }), signer);
+    const other = await b.prepareEdit(did, { parent, name: "Harbor, local", author });
+    const reentrant: SharedHost = {
+      accepted: (d) => host.accepted(d),
+      async submit() {
+        const local = await b.commit(other, signer);
+        return { status: "stale-parent", head: local.original.checkpoint };
+      },
+    };
+    const timeout = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 2_000));
+    const result = await Promise.race([b.submit(mine, reentrant).then((x) => x.status), timeout]);
+    expect(result).toBe("stale-parent");
+  });
+
+  test("review: reconcile refuses to build on the host's head while local history is ahead of it (P6.8)", async () => {
+    const r = await committedRefusal();
+    await r.b.edit(r.did, { parent: r.parent, name: "Harbor, local only", author: r.author, signer: r.signer });
+    await rejects(r.b.reconcile(r.did, { host: r.host, refused: r.x.versionId, author: r.author, signer: r.signer, change: { name: "Harbor, reconciled" } }), "stale-parent", "LOCAL_AHEAD_OF_HOST");
+  });
+
+  test("review: a later stale-parent answer never replaces a historical refusal, and pending is cleared only for its own entry", async () => {
+    const { b, did, parent, author, signer, host } = await twoDevices();
+    const mine = await b.sign(await b.prepareEdit(did, { parent, name: "Harbor, twice", author }), signer);
+    const historical: SharedHost = { accepted: (d) => host.accepted(d), async submit() { return { status: "historical-authority", head: parent!, reason: "key-removed-since" }; } };
+    expect((await b.submit(mine, historical)).status).toBe("historical-authority");
+    const [first] = await b.refused(did);
+    expect(first.historicalAuthorityReason).toBe("key-removed-since");
+    // A second copy already in flight gets a stale-parent answer: the historical record stays.
+    const other = await b.sign(await b.prepareEdit(did, { parent, name: "Harbor, other", author }), signer);
+    await (b as unknown as { store: { putPending(d: string, p: unknown): Promise<void> } }).store.putPending(did, { parent, entry: other.line });
+    const decided = await (await (b as unknown as { decideSubmission(c: unknown, a: unknown): Promise<() => Promise<{ status: string }>> }).decideSubmission(mine, { status: "stale-parent", head: "9-elsewhere" }))();
+    expect(decided.status).toBe("historical-authority");
+    expect((await b.refused(did))[0].historicalAuthorityReason).toBe("key-removed-since");
+    expect((await b.pending(did))?.line).toBe(other.line);
+  });
+
+  test("review: a second historical refusal of the same entry keeps the descendants it blocks (D25)", async () => {
+    const r = await committedRefusal();
+    if (r.answer.status !== "historical-authority") throw new Error("expected a refusal");
+    expect(r.answer.refused.blocked).toEqual([r.yId]);
+    const decide = (r.b as unknown as { decideSubmission(c: unknown, a: unknown): Promise<() => Promise<{ status: string; refused?: { blocked: string[] } }>> }).decideSubmission.bind(r.b);
+    const again = await (await decide(r.x, { status: "historical-authority", head: r.parent, reason: "did-deactivated-since" }))();
+    expect(again.status).toBe("historical-authority");
+    expect(again.refused?.blocked).toEqual([r.yId]);
+    const [record] = await r.storeB.getRefused(r.did);
+    expect(record.historicalAuthorityReason).toBe("key-removed-since");
+    expect(JSON.parse(record.descendants![0]).versionId).toBe(r.yId);
+  });
+
+  test("review: a draft prepared on an entry later refused cannot be signed, even after a crash left it on the main line (D25)", async () => {
+    const env = await twoDevices();
+    const x = await env.b.edit(env.did, { parent: env.parent, name: "Harbor, X", author: env.author, signer: env.signer });
+    const onX = await env.b.prepareEdit(env.did, { parent: x.original.checkpoint, name: "Harbor, on X", author: env.author });
+    const xLine = (await env.b.committedLog(env.did)).trimEnd().split("\n").at(-1)!;
+    const candidate = { ...(await env.b.sign(await env.b.prepareEdit(env.did, { parent: x.original.checkpoint, name: "unused", author: env.author }), env.signer)), entry: parseJson(xLine) as never, line: xLine, versionId: x.original.checkpoint, parent: env.parent };
+    const refusing: SharedHost = { accepted: (d) => env.host.accepted(d), async submit() { return { status: "historical-authority", head: env.parent!, reason: "key-removed-since" }; } };
+    expect((await env.b.submit(candidate as never, refusing)).status).toBe("historical-authority");
+    // As if a crash left X on the main line.
+    await env.storeB.commit(env.did, { expectedHead: env.parent, log: `${await env.b.committedLog(env.did)}${xLine}\n` });
+    const reopened = OriginalsSDK.create({ store: env.storeB, authors: [env.alice.evidence()] });
+    await rejects(reopened.sign(onX, env.signer), "stale-parent");
+  });
+
+  test("review: re-importing a copy made before the refusal does not bring the refused entries back into fork or freshness checks (D25)", async () => {
+    const env = await twoDevices();
+    const x = await env.b.edit(env.did, { parent: env.parent, name: "Harbor, X", author: env.author, signer: env.signer });
+    await env.b.edit(env.did, { parent: x.original.checkpoint, name: "Harbor, Y", author: env.author, signer: env.signer });
+    const before = (await env.b.package(env.did)).bytes;
+    const xLine = (await env.b.committedLog(env.did)).trimEnd().split("\n").at(-2)!;
+    const candidate = { kind: "candidate", original: env.did, parent: env.parent, versionId: x.original.checkpoint, line: xLine, entry: parseJson(xLine), bytes: new Map() };
+    const refusing: SharedHost = { accepted: (d) => env.host.accepted(d), async submit() { return { status: "historical-authority", head: env.parent!, reason: "key-removed-since" }; } };
+    expect((await env.b.submit(candidate as never, refusing)).status).toBe("historical-authority");
+    // Nothing new to it: not reported as a conflict to the caller.
+    expect((await env.b.import(before)).status).toBe("already-current");
+    const view = await env.b.get(env.did);
+    expect(view.checkpoint).toBe(env.parent);
+    expect(view.report.fork).toBeNull();
+    expect(view.report.validAsOf).not.toBeNull();
+    // The refused branch is not a newer copy: local history is not reported stale behind it.
+    expect(view.report.assetFreshness.status).not.toBe("stale");
+    expect(view.report.assetFreshness.copies.every((c) => c.status !== "behind")).toBe(true);
+    expect(readEvidence((await env.b.package(env.did)).bytes).log.includes(xLine)).toBe(false);
+  });
+
+  test("review: an entry blocked by a refusal is never sent to another host (D25)", async () => {
+    const r = await committedRefusal();
+    const [kept] = await r.b.refused(r.did);
+    const yLine = kept.blockedLines[0];
+    const y = { kind: "candidate", original: r.did, parent: r.x.versionId, versionId: r.yId, line: yLine, entry: parseJson(yLine), bytes: new Map() };
+    let sent = 0;
+    const other: SharedHost = { accepted: (d) => r.host.accepted(d), async submit() { sent++; return { status: "accepted", checkpoint: r.yId, head: r.yId }; } };
+    await rejects(r.b.submit(y as never, other), "unauthorized-key", "CANDIDATE_REFUSED");
+    expect(sent).toBe(0);
+  });
+
+  test("review: a refusal of one signed copy of a version withholds any other copy of it (D25)", async () => {
+    const env = await twoDevices();
+    const x = await env.b.edit(env.did, { parent: env.parent, name: "Harbor, X", author: env.author, signer: env.signer });
+    const xLine = (await env.b.committedLog(env.did)).trimEnd().split("\n").at(-1)!;
+    // Another valid copy of the same version (a non-deterministic signature): same versionId, other bytes.
+    const other = xLine.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    expect(other).not.toBe(xLine);
+    await env.storeB.putRefused(env.did, { label: "refused", parent: env.parent!, entry: other, hostHead: env.parent!, historicalAuthorityReason: "key-removed-since" });
+    expect((await env.b.get(env.did)).checkpoint).toBe(env.parent);
+    expect((await env.b.committedLog(env.did)).includes(x.original.checkpoint)).toBe(false);
+  });
+
+  test("review: entries after a refused one are blocked even before the refusal record lists them (D25)", async () => {
+    const env = await twoDevices();
+    const x = await env.b.edit(env.did, { parent: env.parent, name: "Harbor, X", author: env.author, signer: env.signer });
+    const y = await env.b.edit(env.did, { parent: x.original.checkpoint, name: "Harbor, Y", author: env.author, signer: env.signer });
+    const xLine = (await env.storeB.get(env.did))!.log.trimEnd().split("\n").at(-2)!;
+    // As if the write adding Y to the record failed after the refusal itself was recorded.
+    await env.storeB.putRefused(env.did, { label: "refused", parent: env.parent!, entry: xLine, hostHead: env.parent!, historicalAuthorityReason: "key-removed-since" });
+    const withheld = await (env.b as unknown as { withheldVersions(d: string): Promise<Set<string>> }).withheldVersions(env.did);
+    expect(withheld.has(x.original.checkpoint)).toBe(true);
+    expect(withheld.has(y.original.checkpoint)).toBe(true);
+  });
+
+  test("review: two signed copies of one version: a historical refusal after a stale-parent one stands and keeps both copies' bytes (D25)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, copies", author: env.author }), env.signer);
+    const bLine = a.line.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    const b = { ...a, line: bLine, entry: parseJson(bLine) as never };
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<{ status: string }>> }).decideSubmission.bind(env.b);
+    expect((await (await decide(a, { status: "stale-parent", head: "2-elsewhere" }))()).status).toBe("stale-parent");
+    expect((await (await decide(b, { status: "historical-authority", head: env.parent, reason: "key-removed-since" }))()).status).toBe("historical-authority");
+    const [kept] = await env.b.refused(env.did);
+    expect(kept.historicalAuthorityReason).toBe("key-removed-since");
+    expect([kept.line, ...kept.copies].sort()).toEqual([a.line, bLine].sort());
+  });
+
+  test("review: two stale-parent answers for two signed copies of one version keep both copies' bytes (D25)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, two stale", author: env.author }), env.signer);
+    const bLine = a.line.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    const b = { ...a, line: bLine, entry: parseJson(bLine) as never };
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<{ status: string }>> }).decideSubmission.bind(env.b);
+    expect((await (await decide(a, { status: "stale-parent", head: "2-elsewhere" }))()).status).toBe("stale-parent");
+    expect((await (await decide(b, { status: "stale-parent", head: "2-elsewhere" }))()).status).toBe("stale-parent");
+    const [kept] = await env.b.refused(env.did);
+    expect([kept.line, ...kept.copies].sort()).toEqual([a.line, bLine].sort());
+  });
+
+  test("review: refusal records merge, so no write order loses a copy, a descendant or a historical reason (D25)", async () => {
+    const store = new MemoryStore();
+    const base = { label: "refused" as const, parent: "1-p", hostHead: "1-p" };
+    const a = '{"versionId":"2-x","proof":[{"proofValue":"zA"}]}';
+    const b = '{"versionId":"2-x","proof":[{"proofValue":"zB"}]}';
+    await store.putRefused("did:vh:z", { ...base, entry: a, historicalAuthorityReason: "key-removed-since", descendants: ['{"versionId":"3-y"}'] });
+    await store.putRefused("did:vh:z", { ...base, entry: a });
+    await store.putRefused("did:vh:z", { ...base, entry: b });
+    const [r] = await store.getRefused("did:vh:z");
+    expect(r.entry).toBe(a);
+    expect(r.copies).toEqual([b]);
+    expect(r.descendants).toEqual(['{"versionId":"3-y"}']);
+    expect(r.historicalAuthorityReason).toBe("key-removed-since");
+  });
+
+  test("review: a stale-parent answer for a copy of a version another copy of which was accepted keeps its bytes and does not refuse the version (P6.8)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, accepted copy", author: env.author }), env.signer);
+    const bLine = a.line.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    const b = { ...a, line: bLine, entry: parseJson(bLine) as never };
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<{ status: string }>> }).decideSubmission.bind(env.b);
+    expect((await (await decide(a, { status: "accepted", checkpoint: a.versionId, head: a.versionId }))()).status).toBe("accepted");
+    expect((await (await decide(b, { status: "stale-parent", head: a.versionId }))()).status).toBe("stale-parent");
+    const [kept] = await env.b.refused(env.did);
+    expect([kept.line, ...kept.copies]).toContain(bLine);
+    // The accepted version stays accepted local history.
+    expect((await env.b.get(env.did)).checkpoint).toBe(a.versionId);
+    await (env.b as unknown as { notRefused(d: string, v: string): Promise<void> }).notRefused(env.did, a.versionId);
+  });
+
+  test("review: a refused copy of an accepted version is never sent again, and a host log extending the accepted copy still imports (P6.8)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, accepted copy", author: env.author }), env.signer);
+    const bLine = a.line.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    const b = { ...a, line: bLine, entry: parseJson(bLine) as never };
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<{ status: string }>> }).decideSubmission.bind(env.b);
+    await (await decide(a, { status: "accepted", checkpoint: a.versionId, head: a.versionId }))();
+    await (await decide(b, { status: "stale-parent", head: a.versionId }))();
+    let sent = 0;
+    const counting: SharedHost = { accepted: (d) => env.host.accepted(d), async submit() { sent++; return { status: "stale-parent", head: a.versionId }; } };
+    await rejects(env.b.submit(b as never, counting), "stale-parent", "CANDIDATE_REFUSED");
+    expect(sent).toBe(0);
+    // Another device extends the accepted copy; importing that history is not a conflict.
+    const other = OriginalsSDK.create({ store: new MemoryStore(), authors: [env.alice.evidence()], clock: clock(Date.parse("2026-10-18T12:00:05Z")) });
+    await other.import((await env.b.package(env.did)).bytes);
+    await other.edit(env.did, { parent: a.versionId, name: "Harbor, C", author: env.author, signer: env.signer });
+    expect((await env.b.import((await other.package(env.did)).bytes)).status).toBe("imported");
+  });
+
+  test("review: a log carrying the exact refused copy is never imported as history, even when its version is (P6.8)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, accepted copy", author: env.author }), env.signer);
+    const bLine = a.line.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    const b = { ...a, line: bLine, entry: parseJson(bLine) as never };
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<{ status: string }>> }).decideSubmission.bind(env.b);
+    await (await decide(a, { status: "accepted", checkpoint: a.versionId, head: a.versionId }))();
+    await (await decide(b, { status: "stale-parent", head: a.versionId }))();
+    const storeImport = (env.b as unknown as { storeImportLocked(c: unknown, r: unknown, f: string, d: string, ids: string[], m: boolean): Promise<string> }).storeImportLocked.bind(env.b);
+    const local = await env.b.committedLog(env.did);
+    // B followed by a further entry C, as a host log extending the refused copy would be.
+    const withB = `${local.replace(a.line, bLine)}{"versionId":"3-QmC","state":{}}\n`;
+    // The same refused entry re-encoded (an escaped character): still the refused copy.
+    const reencoded = withB.replace(bLine, bLine.replace(/"name":"Harbor, accepted copy"/, '"name":"Harbor\\u002c accepted copy"'));
+    expect(reencoded).not.toBe(withB);
+    const ids = withB.trimEnd().split("\n").map((l) => JSON.parse(l).versionId as string);
+    for (const log of [withB, reencoded]) {
+      const status = await storeImport({ log, authors: [], bytes: new Map() }, { original: env.did, retain: { authors: {} } }, "host", env.did, ids, false).catch((e: Error) => `threw: ${e.message}`);
+      expect(status).not.toBe("imported");
+    }
+    expect((await env.b.committedLog(env.did)).includes(bLine)).toBe(false);
+  });
+
+  test("review: a stale-parent answer for an entry local history holds in another encoding is not recorded as a refused copy (P14.2, P6.8)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, encoded", author: env.author }), env.signer);
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<unknown>> }).decideSubmission.bind(env.b);
+    await (await decide(a, { status: "accepted", checkpoint: a.versionId, head: a.versionId }))();
+    const local = (await env.storeB.get(env.did))!.log;
+    expect(local.includes(a.line)).toBe(true);
+    const reencoded = local.replace(a.line, a.line.replace('"name":"Harbor, encoded"', '"name":"Harbor\\u002c encoded"'));
+    expect(reencoded).not.toBe(local);
+    await env.storeB.commit(env.did, { expectedHead: a.versionId, log: reencoded });
+    await rejects(decide(a, { status: "stale-parent", head: "9-elsewhere" }), "fork", "HOST_DIVERGES");
+    expect(await env.b.refused(env.did)).toHaveLength(0);
+  });
+
+  test("review: an acceptance of a copy already refused by another host is never reported as accepted (P6.8)", async () => {
+    const env = await twoDevices();
+    const a = await env.b.sign(await env.b.prepareEdit(env.did, { parent: env.parent, name: "Harbor, two hosts", author: env.author }), env.signer);
+    const bLine = a.line.replace(/"proofValue":"z(.)/, (_m, c: string) => `"proofValue":"z${c === "A" ? "B" : "A"}`);
+    const b = { ...a, line: bLine, entry: parseJson(bLine) as never };
+    const decide = (env.b as unknown as { decideSubmission(c: unknown, ans: unknown): Promise<() => Promise<unknown>> }).decideSubmission.bind(env.b);
+    // Copy A becomes local history; copy B is refused by one host and then acknowledged by another.
+    await (await decide(a, { status: "accepted", checkpoint: a.versionId, head: a.versionId }))();
+    await (await decide(b, { status: "stale-parent", head: a.versionId }))();
+    await rejects((async () => (await decide(b, { status: "accepted", checkpoint: a.versionId, head: a.versionId }))())(), "stale-parent", "CANDIDATE_REFUSED");
   });
 });

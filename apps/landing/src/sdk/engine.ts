@@ -672,6 +672,14 @@ export class DemoEngine {
       this.emit("asset:refused", `The host refused ${short(result.refused.versionId)}: ${short(result.hostHead)} was saved first`, { refused: result.refused.versionId, hostHead: result.hostHead });
       throw new StaleSaveError(result.refused.versionId, result.hostHead);
     }
+    if (result.status === "historical-authority") {
+      const reason = result.reason === "key-removed-since" ? "The signing key is no longer authorized."
+        : result.reason === "did-deactivated-since" ? "The signing identity or its author is deactivated." : result.reason;
+      this.emit("asset:refused", `The host refused ${short(result.refused.versionId)}. ${reason}`,
+        { refused: result.refused.versionId, hostHead: result.hostHead });
+      throw new OriginalsError("unauthorized-key", "HISTORICAL_AUTHORITY_REFUSED",
+        `The host refused the save. The draft was kept. ${reason}`, { refused: result.refused.versionId, hostHead: result.hostHead });
+    }
     return result.original;
   }
 
