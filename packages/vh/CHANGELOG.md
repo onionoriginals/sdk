@@ -1,5 +1,57 @@
 # @originals/vh
 
+## 0.6.0
+
+### Minor Changes
+
+- 82d9136: did:og on Bitcoin, following spec #102 (D24).
+
+  - **Holder output.** A sat read and a report's holder now carry the output as `{address, outpoint}`. When two reads at the evidence tip put a named did:btco author or editor sat in the same output as the anchoring sat, the report includes a `signer-sat-with-holder` diagnostic (P5.13). It fails neither check.
+  - **Earlier anchors.** An earlier anchoring publication of the same Original on another sat that cannot be decided now fails the transfer check. The default check is unchanged.
+  - **Buyers.** `@originals/vh/og` adds `verifyOriginalForBuyer` and buyer classification with a visit budget. `@originals/sdk/og` adds `checkBuyer` and `originals-og buyer`. When the budget runs out, the result is unavailable: there is no partial report and no new report status.
+  - **Writer.** Before broadcasting, `originals-og anchor` checks where the final transaction sends each did:btco signer's sat. If that routing can't be established, it stops. A known shared output needs a separate confirmation: the code printed with the warning, typed back. `--yes` and "yes" never give it. A commit that an earlier SDK version submitted is never continued by this version.
+
+  Changes existing callers may notice:
+
+  - `@originals/vh/og` types: `MergedSat.holder`, `SatRead.holder`, `PresentationWarning.missing` and `AnchoredEvaluator` have new shapes.
+  - `verifyOriginal` throws `BuyerVerificationUnavailableError` when the earlier claims supplied exceed the buyer classification budget.
+  - `@originals/sdk/og`: `OrdExplorer.output()` may return `inscriptions: null`. `readSatEvidence()` returns the new holder shape. `describeTransferCheck()` on a stored report that has a `bitcoin` section without `undecidedEarlierAnchors` (written before this version) says `unavailable` until the Original is verified again.
+
+- fba1511: did:og: reports label every entry they considered, and three checks follow the spec more closely.
+
+  - Entries waiting on an unverifiable inscription are labelled `waiting` (P9.36), and the entries of a second valid anchor `conflicting` (P9.16). A publication that extends neither the head nor an undecided entry is no longer listed as waiting. An entry inscribed more than once has one label (P7.19), and a copy that fails does not decide it while another copy is accepted, unverifiable or waiting.
+  - Verification limits how many pending entries it compares later ones with. Past the limit, a later entry of the same Original is listed as waiting without looking up what it extends.
+  - `anchoring-sat-not-read` names `P9.17` for a sat read but not in full and `P9.10` when indexes disagree on it, rather than `P7.14` (P14.25).
+  - An inscription of an Original's genesis entry under another `method` value reports `unsupported`, as a log does (P14.1).
+  - `writeCarriedOgFile` takes `evidence`, and refuses with `CARRIER_NOT_ACCEPTED` when the last entry is not accepted on it (P7.15).
+
+  **Apps that write carried files need a change.** `evidence` is required for any Original whose entries name a sat (a `did:btco` alias); without it the call throws `CARRIER_NOT_ACCEPTED`. Pass the evidence set you would pass to `verifyOriginal`: the signer histories and the read of that sat. For an Original that names no sat it stays optional.
+
+  ```ts
+  await writeCarriedOgFile(version, entries, { disclosed, evidence });
+  ```
+
+- d93e225: did:og: check a did:webvh alias for an existing Original from logs signed elsewhere (P3.6, P14.29).
+
+  `@originals/vh/og` adds `checkAliasUpdate`, `aliasCheckpoint` and `prepareAliasEntry`, and exports `gatherEvidence`. The check confirms four things: the signed entry extends the exact checkpoint, the existing author key signed it, it changes nothing but the alias list, and the alias's did:webvh log points back through `alsoKnownAs`. Anchored Originals are refused (P9.10). `@originals/sdk/og` adds `bundleEvidence`, `aliasSigningRequest`, `inspectBundle` and `checkBundleAlias`, plus `originals-og alias <inspect|unsigned|verify>`. None of these takes a key or signs anything, and a verified result is not a hosted alias.
+
+- b63e9a7: Report whether the selected did:og checkpoint is active or deactivated and display deactivation alongside the CLI transfer verdict (P7.18, P7.22).
+- 41b3904: Originals draft 4 (`og:1.0-draft.4`), as the new entry `@originals/vh/draft4`.
+
+  It checks a log, a file that carries its log, a bundle and a website, and it writes and signs entries, carries logs in files and plans inscriptions. Every entry has two signatures, Ed25519 and ML-DSA-44, which adds the dependency `@noble/post-quantum`. Draft 1 stays in `@originals/vh/og` and is unchanged, but for the two fixes below. The two formats are not converted into each other.
+
+  Two checks that draft 1 uses too are stricter:
+
+  - A text block is refused for more HTML and Markdown files in which a browser or a Markdown program would not see it as a comment, such as after an element that is never closed.
+  - Fetching refuses the IPv6 addresses for documentation in `3fff::/20`, and all others outside `2000::/3`.
+
+### Patch Changes
+
+- 29b3f60: Lint with `@eslint/js` 10. Its recommended set adds `no-useless-assignment`
+  and `preserve-caught-error`: dead initial values before a `try` that assigns
+  on every path are removed, and errors rethrown from a `catch` now carry the
+  caught error as `cause`. Messages and error types are unchanged.
+
 ## 0.5.2
 
 ### Patch Changes
