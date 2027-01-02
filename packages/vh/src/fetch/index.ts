@@ -126,8 +126,8 @@ export function isPublicAddress(address: string): boolean {
   if (v6[0] === 0x20 && v6[1] === 0x02) return false; // 6to4, which embeds an IPv4 address
   if (v6[0] === 0x20 && v6[1] === 0x01 && (v6[2] & 0xfe) === 0x00) return false; // IETF protocol assignments, incl. Teredo
   if (v6[0] === 0xfe && (v6[1] & 0xc0) === 0xc0) return false; // site-local (deprecated)
-  if (v6[0] === 0x01 && v6[1] === 0x00 && zero(2, 8)) return false; // discard-only
-  return true;
+  if (v6[0] === 0x3f && v6[1] === 0xff && (v6[2] & 0xf0) === 0x00) return false; // documentation
+  return (v6[0] & 0xe0) === 0x20; // nothing outside 2000::/3 is global unicast
 }
 
 // ---------------------------------------------------------------------------

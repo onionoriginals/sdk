@@ -13,9 +13,43 @@ browser-safe, with no Node builtins or `Buffer` in any entry.
 | `@originals/vh/didvh` | did:vh resolution with logs passed directly, and the extension mechanism (did:vh PR 3) |
 | `@originals/vh/webvh` | did:webvh 1.0 on VH-Log (didwebvh PR 302): identifier rules, DID-to-HTTPS transformation, portability, implicit services, resolution of logs passed directly |
 | `@originals/vh/originals` | The `originals:1.0` extension: asset state rules, author DID histories and binding (P5.2, P5.3, P5.8, P5.11), the derived DID document, entry builders and `verifyOriginal`'s report |
+| `@originals/vh/draft4` | Originals draft 4 (`og:1.0-draft.4`): checking a log, a file, a bundle or a website, writing and signing entries with two keys, log blocks in files, and the inscriptions to make. Not in the root entry |
 
-The root entry re-exports all of them, plus `OriginalsError` and its error
+The root entry re-exports all the others, plus `OriginalsError` and its error
 categories.
+
+## Draft 4
+
+`@originals/vh/draft4` stands beside `@originals/vh/og`, which follows draft 1.
+They are different formats, and there is no conversion: a log of one is
+`unsupported` to the other. Each entry has two proofs, `eddsa-jcs-2022` and
+`mldsa44-jcs-2024`, so an author's identity needs one key of each kind.
+
+```ts
+import { checkOriginal, keyFromSeed, writeEntry } from "@originals/vh/draft4";
+
+const keys = [
+  keyFromSeed(`${did}#ed`, "eddsa-jcs-2022", edSeed),
+  keyFromSeed(`${did}#pq`, "mldsa44-jcs-2024", pqSeed),
+];
+const identity = { log: identityLog }; // the did.jsonl of the author's did:webvh
+const { log } = await writeEntry(
+  { log: null, author: { did, identity }, change: { name: "Harbor", file, mediaType: "image/png" }, bitcoin: null, wallet: null },
+  keys,
+);
+
+const report = await checkOriginal({ log, files: [file], identities: [{ ...identity, from: "the author" }], bitcoin: null });
+report.result; // "verified", "incomplete", "invalid" or "unsupported"
+```
+
+`prepareEntry` and `signEntry` do the same in two steps, so that a person can
+see `draft.shown` and `draft.tells` before signing. A key can also be any
+`{ id, suite, sign }`, so the seed can stay elsewhere. `checkOriginal` fetches
+nothing: Bitcoin evidence is what the app passes in, and `visitOriginal` is
+the one function that goes to the network.
+
+`interop/draft4.mjs` runs the module under the specification's conformance
+suite.
 
 ## Status against plan 011
 

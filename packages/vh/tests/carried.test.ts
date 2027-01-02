@@ -1052,3 +1052,83 @@ describe("P7.14: anchored Originals", () => {
     expect(r.overall.status).toBe("failed");
   });
 });
+
+describe("text that would hide an added comment", () => {
+  const html = (text: string) => textBlockRefusal(text, "text/html");
+  const markdown = (text: string) => textBlockRefusal(text, "text/markdown");
+
+  test("HTML is read as a browser reads it", () => {
+    for (const text of [
+      "<title>a</titlex>", // another name
+      "<textarea>a</textareas>",
+      "<![CDATA[ > <textarea> ]]>", // ends at the first >
+      '<p a=b"><textarea>"</p>', // a quote inside a value
+      '</p "><textarea>">',
+      "<script><!--<script></script>", // the first </script> does not end it
+      "<svg><style><!--</style></svg>", // markup inside SVG
+      "<svg><![CDATA[ > <textarea> ]]></svg>",
+      "<noscript><!--</noscript>", // markup when scripts are off
+      "a </",
+      "</ x",
+      "<p title='",
+      "<svg><p><<script/>", // <p> ends the SVG, and then <script/> is not closed
+      "<select><noembed><!--</noembed>", // markup inside a select
+      "<noscript><math></noscript><![CDATA[<br/><math>",
+    ]) expect(html(text), text).toBeDefined();
+    for (const text of [
+      "<p>a < b</p>",
+      "<!DOCTYPE html><html><body><p class='x'>hi</body></html>\n",
+      "<script>if(a<b){x='it\"s'}</script>",
+      '<p a=b">x</p>',
+      "<svg><style>.a{}</style><title>x</title></svg><p>",
+      "<svg width=1 /><style>a<b</style>",
+      "<noscript><iframe src=x></iframe></noscript>",
+      "a <",
+    ]) expect(html(text), text).toBeUndefined();
+  });
+
+  test("Markdown: a fence can begin after an HTML block, and after a list", () => {
+    for (const text of [
+      "<div>\n```\n</div>\n\n```\nopen",
+      "- a\n\n  ```\n  code\n\nb\n\n```\nopen",
+      "- a\n  ```\n  x\n```\n",
+      "x <!-- a\n\n<textarea>\n -->",
+      "x <textarea> `</textarea>`",
+      'x <!-- a\n\n<div title="\n-->',
+      "   ~~~\na\n```\n",
+      "```` \n```\n",
+      // Where programs differ, each of them counts.
+      "<??>~~~",
+      "- <!-----\n-->",
+      "<div><!--?>```js\n\n-->",
+      "~~~\n1. - a\n~~~\t  ",
+      '<!--> `<b title=" ```\n">',
+      "- <?]]><script>text\n*     </script>?>",
+      "- <div>~~~\n<textarea><div>\n\n\\``</textarea>a`",
+      "<title>\n\n[a]: </title>",
+      "<![CDATA[- <div>\n<!--# ]]>text\n    ```\n-->```",
+      "[a]: \n```\n```\n",
+    ]) expect(markdown(text), text).toBeDefined();
+    for (const text of [
+      "1. Do:\n   ```sh\n   code\n   ```\n2. more\n",
+      "- ```js\n  code\n  ```\n",
+      "1. a\n2. ```\n   x\n   ```\n",
+      "- a\n  - b\n\n    ```\n    x\n\n    y\n    ```\n\nend\n",
+      "- a\n  ```\n  x\n  ```\n\n```\nb\n```\n",
+      "<details>\n<summary>x</summary>\n\n```\na\n```\n\n</details>\n",
+      "<custom>\n```\na\n```\n",
+      "> ```\n> a\n",
+      "a <https://x.example> `a`\n",
+      "# t\n~~~\n```\n~~~\n",
+      '<p align="center">\n<a href="https://x.example"><img\n  src="x.png"></a>\n</p>\n',
+      "<!-- a -->\n\n<!--\nb\n-->\ntext\n",
+    ]) expect(markdown(text), text).toBeUndefined();
+  });
+
+  test("long text takes little time", () => {
+    const start = performance.now();
+    for (const text of ["<a ".repeat(1e6), "- a\n  ```\n".repeat(1e5), "`".repeat(1e6), "`a".repeat(1e6)]) markdown(text);
+    for (const text of ["<svg><title>".repeat(1e5), '<a b="'.repeat(1e6), "<noscript>".repeat(1e5), "<script><!--".repeat(1e5)]) html(text);
+    expect(performance.now() - start).toBeLessThan(5_000);
+  });
+});

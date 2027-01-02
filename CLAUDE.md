@@ -100,3 +100,9 @@ Use `.js` extensions in TypeScript imports that become Node ESM. Noble imports
 use explicit `.js` subpaths such as `@noble/hashes/sha2.js`. Public byte
 interfaces use `Uint8Array`. Keys are Multikey with base58btc multibase. Only
 the two pinned cryptosuites are accepted (P5.12).
+
+`packages/vh/src/draft4` is the exception. It follows draft 4 of the
+specification, where each entry has exactly two proofs, `eddsa-jcs-2022` and
+`mldsa44-jcs-2024`, and its comments cite sections of that draft (4.3, 9.4).
+Run the specification's own suite against it with
+`packages/vh/interop/draft4.mjs`. Nothing else in the repository uses it yet.
