@@ -1247,10 +1247,48 @@ const publicRead: HostedFetch = async (url, options) => {
     throw new OriginalsError("unavailable-bytes", "FETCH_FAILED", `${url} could not be retrieved`);
   }
   if (!res.ok) throw new OriginalsError("unavailable-bytes", "FETCH_STATUS", `${url} answered ${res.status}`);
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  if (bytes.length > options.maxBytes) throw new OriginalsError("unavailable-bytes", "FETCH_TOO_LARGE", `${url} is over ${options.maxBytes} bytes`);
-  return bytes;
+  return readCappedBody(res, url, options.maxBytes);
 };
+
+/**
+ * A response body, read only up to `maxBytes`: an oversize Content-Length is refused before reading,
+ * and the stream is cancelled as soon as it passes the limit, so a hostile host (a did:webvh alias
+ * can name any) cannot make the page buffer an unbounded body. FETCH_TOO_LARGE either way.
+ */
+export async function readCappedBody(res: Response, url: string, maxBytes: number): Promise<Uint8Array> {
+  const tooLarge = () => new OriginalsError("unavailable-bytes", "FETCH_TOO_LARGE", `${url} is over ${maxBytes} bytes`);
+  const declared = res.headers.get("content-length");
+  if (declared !== null && /^\d+$/.test(declared.trim()) && Number(declared.trim()) > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    throw tooLarge();
+  }
+  if (res.body === null) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    let next: Awaited<ReturnType<typeof reader.read>>;
+    try {
+      next = await reader.read();
+    } catch {
+      throw new OriginalsError("unavailable-bytes", "FETCH_FAILED", `${url} could not be retrieved`);
+    }
+    if (next.done) break;
+    total += next.value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw tooLarge();
+    }
+    chunks.push(next.value);
+  }
+  const bytes = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return bytes;
+}
 
 function asSource(source: string | AssetSource): AssetSource {
   return typeof source === "string" ? { content: source, contentType: "image/svg+xml", filename: "artwork.svg" } : source;

@@ -7,10 +7,9 @@ on:
 
 concurrency: release-${{ github.ref }}
 
+# Least privilege: nothing by default; each job is granted only what it needs.
 permissions:
-  contents: write       # create tags / push the Version Packages PR branch
-  pull-requests: write  # open & update the Version Packages PR
-  id-token: write       # npm provenance
+  contents: read
 
 jobs:
   # Maintain the "Version Packages" PR. While changesets are pending on main this
@@ -20,6 +19,9 @@ jobs:
   version:
     name: Version (open release PR)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write       # push the Version Packages PR branch
+      pull-requests: write  # open/update the Version PR and comment the publish plan on it
     outputs:
       hasChangesets: ${{ steps.changesets.outputs['has-changesets'] }}
     steps:
@@ -45,7 +47,7 @@ jobs:
           bun-version: 1.2.22
 
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
 
       - name: Create or update the Version Packages PR
         id: changesets
@@ -91,11 +93,15 @@ jobs:
     needs: version
     if: needs.version.outputs.hasChangesets == 'false'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read        # reads package versions only
     outputs:
       shouldPublish: ${{ steps.check.outputs.should }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # pushes nothing
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -142,6 +148,9 @@ jobs:
     needs: [version, check-publish]
     if: needs.check-publish.outputs.shouldPublish == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write       # push release tags and create GitHub Releases
+      id-token: write       # npm trusted publishing (OIDC) and provenance
     steps:
       # This publish job has no token fallback (see the OIDC step below) — it
       # authenticates purely via npm trusted publishing, which requires a
@@ -171,7 +180,7 @@ jobs:
           bun-version: 1.2.22
 
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
 
       # The ONLY build before publish. The packages deliberately have no
       # `prepublishOnly`: `changeset publish` runs packages concurrently, so a

@@ -18,10 +18,10 @@ on:
   workflow_call:
   workflow_dispatch:
 
+# Least privilege: the build (which installs and runs third-party code) reads only; only the
+# deploy job, which runs no repository code, may write to Pages and mint an OIDC token.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -31,12 +31,16 @@ jobs:
   build:
     name: Build the site
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           # The bundle's objects are rebuilt from every mirrored commit.
           fetch-depth: 0
+          # Pushes nothing; the mirror branch fetch needs no credential in this public repository.
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -44,7 +48,7 @@ jobs:
           bun-version: 1.2.22
 
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
 
       # typedoc and the viewer both resolve workspace packages through their
       # built dist (package.json `exports`), so build them first.
@@ -93,6 +97,9 @@ jobs:
     name: Deploy to GitHub Pages
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write          # deploy the site
+      id-token: write       # actions/deploy-pages authenticates with OIDC
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

@@ -1208,18 +1208,25 @@ export class CredentialManager {
       const currentSubject = current.credentialSubject as CredentialSubject & SubjectWithPrevious;
       const previousCredRef = currentSubject?.previousCredential;
 
-      if (previousCredRef) {
-        // Verify ID link
-        if (previousCredRef.id && previousCredRef.id !== previous.id) {
-          errors.push(`Chain broken at index ${i}: previousCredential.id doesn't match`);
-        }
-
-        // Verify hash link
-        if (previousCredRef.hash) {
-          const expectedHash = await this.computeCredentialHash(previous);
-          if (previousCredRef.hash !== expectedHash) {
-            errors.push(`Chain broken at index ${i}: previousCredential.hash doesn't match`);
-          }
+      // Fail closed: every credential after the first must link to the one before it, by id, hash
+      // or both, and every field it gives must match. An unlinked credential is never part of a chain.
+      if (!previousCredRef || typeof previousCredRef !== 'object') {
+        errors.push(`Chain broken at index ${i}: missing link (no previousCredential)`);
+        continue;
+      }
+      if (previousCredRef.id === undefined && previousCredRef.hash === undefined) {
+        errors.push(`Chain broken at index ${i}: missing link (previousCredential has neither id nor hash)`);
+        continue;
+      }
+      // Verify ID link
+      if (previousCredRef.id !== undefined && previousCredRef.id !== previous.id) {
+        errors.push(`Chain broken at index ${i}: previousCredential.id doesn't match`);
+      }
+      // Verify hash link
+      if (previousCredRef.hash !== undefined) {
+        const expectedHash = await this.computeCredentialHash(previous);
+        if (previousCredRef.hash !== expectedHash) {
+          errors.push(`Chain broken at index ${i}: previousCredential.hash doesn't match`);
         }
       }
     }

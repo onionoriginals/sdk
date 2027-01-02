@@ -1,4 +1,5 @@
 /* istanbul ignore file */
+import { canonicalizeSatoshi } from '../../utils/satoshi-validation.js';
 import type { OrdinalsProvider, InscriptionParts } from '../types.js';
 import { StructuredError } from '../../utils/telemetry.js';
 import { decode as decodeCbor } from '../../utils/cbor.js';
@@ -220,7 +221,10 @@ export class OrdHttpProvider implements OrdinalsProvider {
 
   async getInscriptionsBySatoshi(satoshi: string) {
     if (!satoshi) return [];
-    const data = await fetchJson<any>(buildUrl(this.baseUrl, `/sat/${satoshi}`), this.maxJsonBytes);
+    // Canonical decimal within supply, or a structured INVALID_SATOSHI error before any request, so
+    // nothing but digits ever reaches the path (no `/`, `..`, `?` or `#` against the ord base).
+    const sat = canonicalizeSatoshi(satoshi);
+    const data = await fetchJson<any>(buildUrl(this.baseUrl, `/sat/${encodeURIComponent(sat)}`), this.maxJsonBytes);
     const ids: string[] = Array.isArray(data?.inscription_ids) ? data.inscription_ids : [];
     // Drop malformed ids at the source so they never enter the chain walk / a URL path.
     return ids

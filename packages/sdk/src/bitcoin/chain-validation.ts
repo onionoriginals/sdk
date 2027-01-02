@@ -41,6 +41,10 @@ const object = (value: unknown): Record<string, unknown> =>
 // agreeing evidence in different casing isn't treated as a disagreement.
 const hex = (value: unknown): string => (typeof value === 'string' ? normalizeTxid(value) : String(value));
 
+/** A Core endpoint that cannot leave this machine. */
+const isLoopbackHost = (hostname: string) =>
+  hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+
 /**
  * Cross-check active tip, block hashes and complete ordered transaction lists with
  * an independently configured Core node. This does not authenticate Ordinals
@@ -50,6 +54,12 @@ export function createBitcoinCoreChainValidator(options: BitcoinCoreChainValidat
   const endpoint = new URL(options.endpoint);
   if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.hash) {
     throw new StructuredError('CHAIN_VALIDATOR_CONFIG', 'Use an HTTP(S) Core endpoint without URL credentials or a fragment');
+  }
+  // Plaintext HTTP would send the Basic RPC credentials, and the "independent" chain evidence, across
+  // the network: only an endpoint on this machine may use it (the rule createBitcoinCoreContentValidator
+  // already applies).
+  if (endpoint.protocol === 'http:' && !isLoopbackHost(endpoint.hostname)) {
+    throw new StructuredError('CHAIN_VALIDATOR_CONFIG', 'A non-loopback Core endpoint must use HTTPS');
   }
   const headers = new Headers({ 'content-type': 'application/json' });
   if (options.rpcAuth) headers.set('authorization', 'Basic ' + base64.encode(
