@@ -33,7 +33,7 @@
     "@originals/vh": "^0.5.0",
     "@scure/base": "^2.2.0",
     "@scure/btc-signer": "^2.4.1",
-    "@turnkey/api-key-stamper": "^0.6.7",
+    "@turnkey/api-key-stamper": "^0.6.20",
     "@turnkey/crypto": "^2.10.0",
     "@turnkey/sdk-browser": "^8.8.0",
     "didwebvh-ts": "^3.0.0",
